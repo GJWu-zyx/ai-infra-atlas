@@ -165,7 +165,7 @@ export const QUESTIONS: Question[] = [
     minutes: 5,
     tags: ["Decode", "Memory Bound", "TCO"],
     answer:
-      "单请求 Decode 每生成一个 token，矩阵乘退化为近似矩阵向量乘：计算约 2N FLOPs，却要读取约 N × bytes 的权重，算术强度约为 2 FLOPs/Byte，远低于现代 GPU 的 ridge point。因此时间下界近似为“需要读取的权重字节数 ÷ 有效显存带宽”；batch 内多个请求共享权重读取，是吞吐提升的关键。",
+      "单请求 Decode 每生成一个 token，矩阵乘退化为近似矩阵向量乘：计算约 2N FLOPs，却要读取约 N×bytes 的权重，所以算术强度 I=2/bytes FLOPs/Byte；FP16/BF16 每元素 2 字节时约为 1 FLOP/Byte，远低于现代 GPU 的 ridge point。因此时间下界近似为“需要读取的权重字节数 ÷ 有效显存带宽”；batch 内多个请求共享权重读取，是吞吐提升的关键。",
     points: [
       "7B × FP16 ≈ 14GB；在 2TB/s 有效带宽下，权重读取下界约 7ms/token，理论约 140 token/s。",
       "真实值还受 KV Cache 读取、kernel 启动、通信、MoE 路由和带宽利用率影响。",
@@ -321,7 +321,7 @@ export const QUESTIONS: Question[] = [
     minutes: 4,
     tags: ["Prefill", "Decode", "TTFT", "TPOT"],
     answer:
-      "Prefill 一次并行处理完整 prompt，矩阵乘尺寸大，通常是 compute-bound，主要决定首 token 延迟 TTFT；Decode 每步只新增一个 token，需要反复读取权重与历史 KV，通常是 memory-bound，主要决定 token 间延迟 TPOT。Larger prompt 提高 Prefill 效率，却可能阻塞其他请求；batch 提高 Decode 吞吐，却会推高单请求等待。",
+      "Prefill 一次并行处理完整 prompt，矩阵乘尺寸大，通常是 compute-bound，主要决定首 token 延迟 TTFT；Decode 每步只新增一个 token，需要反复读取权重与历史 KV，通常是 memory-bound，主要决定 token 间延迟 TPOT。更长的 prompt 会提高 Prefill 并行度与效率，却可能阻塞其他请求；batch 提高 Decode 吞吐，却会推高单请求等待。",
     points: [
       "在线服务同时看 TTFT、TPOT、端到端 P95/P99 与 goodput；吞吐不是唯一目标。",
       "Chunked prefill 把长 prompt 切片，与 Decode 混批，以 TTFT 换 TPOT 与其他请求公平性。",
@@ -419,7 +419,7 @@ export const QUESTIONS: Question[] = [
     answer:
       "小 draft model 或树状候选先生成 k 个 token，大模型一次并行验证这些位置，并用接受采样规则保持目标分布不变。原本 k 次串行 memory-bound Decode 被一次较大的前向替代；如果接受率足够高，每步平均产出超过 1 个 token，从而加速。",
     points: [
-      "加速比 ≈ 平均每轮接受 token 数 ÷ 验证与草稿成本，受到接受率、draft 速度与 batch 大小影响。",
+      "加速比 ≈ E[每轮接受 token 数] × T_target_single_token / T_round(draft + verify)，其中 T_target_single_token 是目标模型正常单 token 步时，T_round 是一轮草稿与验证时间。收益受接受率、draft 速度和 batch 形态影响。",
       "高并发下目标模型已进入 compute-bound，额外验证计算可能抵消收益；低 batch、长输出更容易获益。",
       "拒绝后的回退、采样分布一致性以及工程实现复杂度是关键。",
     ],

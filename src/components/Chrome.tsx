@@ -3,6 +3,7 @@ import {
   BookOpen,
   Command,
   GraduationCap,
+  Library,
   Network,
   RotateCcw,
   Search,
@@ -12,22 +13,24 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { MODULES } from "../data/curriculum";
 import { QUESTIONS } from "../data/questions";
+import { ROADMAP } from "../data/roadmap";
 import { SOURCES } from "../data/sources";
+import {
+  buildSearchIndex,
+  searchEntries,
+  type SearchKind,
+} from "../lib/search";
 import type {
-  KnowledgeModule,
   ModuleId,
   ProgressState,
   Question,
   SourceItem,
 } from "../types";
 import { NAV_ITEMS } from "./HeaderHero";
-
-const MODULE_MAP = Object.fromEntries(
-  MODULES.map((module) => [module.id, module]),
-) as Record<ModuleId, KnowledgeModule>;
 
 interface FooterProps {
   onNavigate: (id: string) => void;
@@ -87,15 +90,12 @@ export function Footer({
   );
 }
 
-type PaletteKind = "question" | "module" | "source";
-
 interface PaletteResult {
   id: string;
-  kind: PaletteKind;
+  kind: SearchKind;
   title: string;
   subtitle: string;
   meta: string;
-  score: number;
   action: () => void;
 }
 
@@ -104,6 +104,7 @@ interface CommandPaletteProps {
   onClose: () => void;
   onSelectQuestion: (question: Question) => void;
   onSelectModule: (id: ModuleId) => void;
+  onSelectLesson: (weekId: string, chapterId: string) => void;
   onSelectSource: (source: SourceItem) => void;
 }
 
@@ -112,10 +113,16 @@ export function CommandPalette({
   onClose,
   onSelectQuestion,
   onSelectModule,
+  onSelectLesson,
   onSelectSource,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const totalLessons = ROADMAP.reduce(
+    (sum, week) => sum + week.chapters.length,
+    0,
+  );
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -123,67 +130,95 @@ export function CommandPalette({
     return () => document.body.classList.remove("palette-open");
   }, []);
 
+  const searchIndex = useMemo(
+    () =>
+      buildSearchIndex({
+        questions: QUESTIONS,
+        modules: MODULES,
+        sources: SOURCES,
+        roadmap: ROADMAP,
+        masteredIds: new Set(progress.mastered),
+      }),
+    [progress.mastered],
+  );
+
   const results = useMemo<PaletteResult[]>(() => {
-    const keyword = query.trim().toLowerCase();
-    const questionResults = QUESTIONS.map((question) => ({
-      id: `q:${question.id}`,
-      kind: "question" as const,
-      title: question.title,
-      subtitle: `${MODULE_MAP[question.module].title} · ${question.tags
-        .slice(0, 2)
-        .join(" / ")}`,
-      meta: progress.mastered.includes(question.id) ? "已掌握" : "题目",
-      score:
-        (question.title.toLowerCase().includes(keyword) ? 4 : 0) +
-        (question.tags.join(" ").toLowerCase().includes(keyword) ? 2 : 0) +
-        question.frequency / 100,
-      action: () => onSelectQuestion(question),
-    }));
-    const moduleResults = MODULES.map((module) => ({
-      id: `m:${module.id}`,
-      kind: "module" as const,
-      title: module.title,
-      subtitle: `${module.en} · ${module.summary}`,
-      meta: "知识域",
-      score:
-        (module.title.toLowerCase().includes(keyword) ? 4 : 0) +
-        module.signal / 100,
-      action: () => onSelectModule(module.id),
-    }));
-    const sourceResults = SOURCES.map((source) => ({
-      id: `s:${source.id}`,
-      kind: "source" as const,
-      title: source.title,
-      subtitle: `${source.publisher} · ${source.tags.slice(0, 3).join(" / ")}`,
-      meta: source.type,
-      score:
-        (source.title.toLowerCase().includes(keyword) ? 4 : 0) +
-        (source.tags.join(" ").toLowerCase().includes(keyword) ? 2 : 0),
-      action: () => onSelectSource(source),
-    }));
-    const all = [...questionResults, ...moduleResults, ...sourceResults];
-    if (!keyword) {
-      return all
-        .sort((a, b) => b.score - a.score)
-        .filter((item) => item.kind === "question")
-        .slice(0, 7);
-    }
-    return all
-      .filter(
-        (item) =>
-          item.title.toLowerCase().includes(keyword) ||
-          item.subtitle.toLowerCase().includes(keyword) ||
-          item.meta.toLowerCase().includes(keyword),
-      )
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 10);
+    return searchEntries(searchIndex, query).map((entry) => {
+      let action = () => {};
+      if (entry.kind === "question") {
+        const question = QUESTIONS.find(
+          (item) => item.id === entry.refId,
+        );
+        if (question) action = () => onSelectQuestion(question);
+      } else if (entry.kind === "lesson" && entry.parentId) {
+        action = () => onSelectLesson(entry.parentId!, entry.refId);
+      } else if (entry.kind === "module") {
+        action = () => onSelectModule(entry.refId as ModuleId);
+      } else if (entry.kind === "source") {
+        const source = SOURCES.find((item) => item.id === entry.refId);
+        if (source) action = () => onSelectSource(source);
+      }
+      return {
+        id: entry.id,
+        kind: entry.kind,
+        title: entry.title,
+        subtitle: entry.subtitle,
+        meta: entry.meta,
+        action,
+      };
+    });
   }, [
     onSelectModule,
     onSelectQuestion,
     onSelectSource,
-    progress.mastered,
+    onSelectLesson,
     query,
+    searchIndex,
   ]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (activeIndex >= results.length) {
+      setActiveIndex(Math.max(0, results.length - 1));
+    }
+  }, [activeIndex, results.length]);
+
+  const handleDialogKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      inputRef.current?.focus();
+      return;
+    }
+    if (results.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIndex((index) => (index + 1) % results.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIndex(
+        (index) => (index - 1 + results.length) % results.length,
+      );
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setActiveIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setActiveIndex(results.length - 1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      results[activeIndex]?.action();
+    }
+  };
 
   return (
     <div
@@ -197,6 +232,7 @@ export function CommandPalette({
         aria-modal="true"
         aria-label="全站搜索"
         onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={handleDialogKeyDown}
       >
         <div className="palette-search">
           <Search size={20} />
@@ -204,17 +240,46 @@ export function CommandPalette({
             ref={inputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索题目、知识域或来源…"
+            placeholder={`搜索题目、${totalLessons} 节讲义、知识域或来源…`}
+            role="combobox"
+            aria-expanded="true"
+            aria-haspopup="listbox"
+            aria-controls="palette-results"
+            aria-autocomplete="list"
+            aria-activedescendant={
+              results[activeIndex]
+                ? `palette-option-${results[activeIndex].id}`
+                : undefined
+            }
           />
           <kbd>ESC</kbd>
         </div>
         <div className="palette-head">
-          <span>{query ? `搜索结果 · ${results.length}` : "高频题目 · 从这里开始"}</span>
-          <span>Enter / 点击打开</span>
+          <span aria-live="polite">
+            {query
+              ? `搜索结果 · ${results.length}`
+              : "高频题目 · 从这里开始"}
+          </span>
+          <span>↑↓ 选择 · Enter 打开</span>
         </div>
-        <div className="palette-results">
+        <div
+          id="palette-results"
+          className="palette-results"
+          role="listbox"
+          aria-label="搜索结果"
+        >
           {results.map((item, index) => (
-            <button key={item.id} type="button" onClick={item.action}>
+            <button
+              key={item.id}
+              id={`palette-option-${item.id}`}
+              type="button"
+              role="option"
+              aria-selected={index === activeIndex}
+              tabIndex={-1}
+              className={index === activeIndex ? "is-active" : ""}
+              onMouseEnter={() => setActiveIndex(index)}
+              onClick={item.action}
+            >
               <span className="palette-index">
                 {String(index + 1).padStart(2, "0")}
               </span>
@@ -223,8 +288,10 @@ export function CommandPalette({
                   <GraduationCap size={16} />
                 ) : item.kind === "module" ? (
                   <Network size={16} />
-                ) : (
+                ) : item.kind === "lesson" ? (
                   <BookOpen size={16} />
+                ) : (
+                  <Library size={16} />
                 )}
               </span>
               <span className="palette-copy">
@@ -239,7 +306,7 @@ export function CommandPalette({
             <div className="palette-empty">
               <Search size={28} />
               <strong>没有找到匹配内容</strong>
-              <p>试试“KV Cache”“FlashAttention”“Kubernetes”或“量化”。</p>
+              <p>试试“RoPE”“KV Cache”“FlashAttention”或“FinOps”。</p>
             </div>
           )}
         </div>
@@ -248,7 +315,8 @@ export function CommandPalette({
             <Command size={14} /> K 打开搜索
           </span>
           <span>
-            {QUESTIONS.length} 题 · {MODULES.length} 域 · {SOURCES.length} 来源
+            {QUESTIONS.length} 题 · {totalLessons} 讲义 · {MODULES.length} 域 ·{" "}
+            {SOURCES.length} 来源
           </span>
         </div>
       </div>

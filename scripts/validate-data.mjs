@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { MODULES } from "../src/data/curriculum.ts";
 import { QUESTIONS } from "../src/data/questions.ts";
 import { ROADMAP } from "../src/data/roadmap.ts";
@@ -71,6 +72,34 @@ for (const [weekIndex, week] of ROADMAP.entries()) {
 
 for (const id of duplicates(chapterIds)) errors.push(`Duplicate roadmap chapter id: ${id}`);
 assert(chapterIds.length === 40, `Expected 40 roadmap chapters, received ${chapterIds.length}`);
+
+const curatedText = [
+  readFileSync(new URL("../src/data/roadmap.ts", import.meta.url), "utf8"),
+  readFileSync(new URL("../src/data/questions.ts", import.meta.url), "utf8"),
+].join("\n");
+
+const forbiddenPhrases = [
+  "静态训练状态约 80GB/卡",
+  "算术强度约 2 FLOPs/Byte",
+  "I 接近 1 FLOP/Byte",
+  "Larger prompt 提高 Prefill 效率",
+  "每轮平均接受 token 数 ÷ 每轮总成本",
+  "期间总资源成本 ÷ 满足质量与 SLO 的有效请求 / 有效训练步",
+];
+for (const phrase of forbiddenPhrases) {
+  assert(!curatedText.includes(phrase), `Curated content regressed to: ${phrase}`);
+}
+
+const requiredPhrases = [
+  "约 17.5–21.9GB/卡",
+  "I=2/bytes FLOPs/Byte",
+  "D_data = D_fw / E",
+  "T_target_single_token / T_round(draft + verify)",
+  "推理 Unit Cost",
+];
+for (const phrase of requiredPhrases) {
+  assert(curatedText.includes(phrase), `Curated content is missing corrected phrase: ${phrase}`);
+}
 
 if (errors.length > 0) {
   console.error(`Data validation failed with ${errors.length} issue(s):`);

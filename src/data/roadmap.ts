@@ -22,7 +22,7 @@ export const ROADMAP: RoadmapWeek[] = [
           {
             heading: "从 token 到一句话：一层 Decoder 做了什么",
             body:
-              "输入通常写成 [B, S]，B 是并行序列数，S 是当前处理的 token 数，隐藏维度为 H。投影得到 Q/K/V 后，每个 head 的最后一维是 d_head，通常会满足 H = H_q × d_head。Attention 先算 QKᵀ / √d_head，加 causal mask 和 softmax，再乘 V；随后经过输出投影、残差、RMSNorm/LayerNorm 和宽度约 4H 的 SwiGLU/MLP。最后按词表维 V 输出 logits。",
+              "输入通常写成 [B, S]，B 是并行序列数，S 是当前处理的 token 数，隐藏维度为 H。投影得到 Q/K/V 后，每个 head 的最后一维是 d_head，通常会满足 H = H_q × d_head。Attention 先算 QKᵀ / √d_head，加 causal mask 和 softmax，再乘 V；随后经过输出投影、残差、RMSNorm/LayerNorm 和 MLP。传统两层 FFN 的中间维常约为 4H；标准 SwiGLU 使用三条矩阵并常把中间维调为约 8/3H（对齐后，Llama 的 11008/4096≈2.69H）。最后按词表维 V 输出 logits。",
             bullets: [
               "MHA：Q 有 H_q 个 head，K/V 也各有 H_q 个 head。",
               "GQA：多个 Q head 共享一组 K/V head，KV Cache 随 H_kv 缩小。",
@@ -134,7 +134,7 @@ export const ROADMAP: RoadmapWeek[] = [
               "算术强度 I = FLOPs / Bytes，单位是 FLOPs/Byte。硬件屋顶由两部分组成：斜线是峰值内存带宽 × I，水平线是峰值算力。两线交点叫 ridge point：I_ridge = Peak FLOPS / Peak BW。I 小于 ridge point 时，即使算力全空也快不了；I 大于它时，多搬数据也换不来吞吐。",
             bullets: [
               "以 312 TFLOPS FP16、2 TB/s 带宽粗算，ridge point ≈ 156 FLOPs/Byte；实际 kernel 还受缓存、指令与占用率影响。",
-              "向量加法的 I 接近 1 FLOP/Byte，几乎没有复用，是典型 memory-bound。",
+              "以 C=A+B 为例，每个元素只做 1 FLOP，却要读 A、B 并写 C：FP32 约 1/12≈0.083 FLOP/Byte，FP16 约 1/6≈0.167 FLOP/Byte，几乎没有复用，是典型 memory-bound。",
               "GEMM 有大 tile 后可把每个读入元素复用 b×b 次，算术强度随 tile 增大而上升；上限受寄存器与 shared memory 约束。",
             ],
           },
@@ -159,7 +159,7 @@ export const ROADMAP: RoadmapWeek[] = [
         interview: {
           question: "一个 4K×4K FP16 GEMM，为什么可能跑满算力，而 batch=1 的 7B Decode 跑不满？",
           answer:
-            "GEMM 的输出元素共享输入行/列，tile 后可达到很高的算术强度，容易进入 compute-bound。Decode 每步每个权重基本只参与一次乘加，I 约为 2 FLOPs/Byte，远低于 GPU 的 ridge point，所以被 HBM 带宽限制。",
+            "GEMM 的输出元素共享输入行/列，tile 后可达到很高的算术强度，容易进入 compute-bound。Decode 每步每个权重基本只参与一次乘加：计算约 2N FLOPs，却读取 N×bytes，因此 I = 2/bytes FLOPs/Byte。FP16/BF16 的 bytes=2，I 约为 1 FLOP/Byte（若权重仅 1 字节才接近 2），远低于 GPU 的 ridge point，所以被 HBM 带宽限制。",
         },
         pitfall:
           "只报 FLOPs 总量或只报“用了 Tensor Core”。真正的判断必须同时知道读写字节数、有效峰值和 profiler 里的 memory/compute throughput。",
@@ -257,7 +257,7 @@ export const ROADMAP: RoadmapWeek[] = [
           {
             heading: "7B Decode 的理论下界怎么算",
             body:
-              "每个权重在单步 Decode 中约做一次乘加，计算约 2N FLOPs，却要从 HBM 读 N × bytes。因此算术强度约 2 FLOPs/Byte，远低于现代 GPU 的 ridge point。时间下界近似是权重字节数除以有效 HBM 带宽：7B × FP16 = 14GB，在 2TB/s 下约 7ms/token，即约 143 token/s 的乐观上限。",
+              "每个权重在单步 Decode 中约做一次乘加，计算约 2N FLOPs，却要从 HBM 读 N × bytes，所以算术强度 I=2/bytes FLOPs/Byte：FP16/BF16（2 字节）约 1 FLOP/Byte，只有 1 字节权重时才接近 2。它远低于现代 GPU 的 ridge point，因此时间下界近似为权重字节数除以有效 HBM 带宽：7B×FP16=14GB，在 2TB/s 下约 7ms/token，即约 143 token/s 的乐观上限。",
             bullets: [
               "真实延迟还要加 KV 读取、kernel launch、通信、MoE 路由与带宽利用率损失。",
               "Batch 增大时多个请求共享权重读取，吞吐可快速增加；进入 compute-bound 后继续加 batch 的收益趋缓而 TPOT 上升。",
@@ -441,7 +441,7 @@ export const ROADMAP: RoadmapWeek[] = [
         interview: {
           question: "你写完一个 vector add 和一个 GEMM，都说“带宽利用率 80%”，为什么优化重点完全不同？",
           answer:
-            "vector add 的算术强度接近 1 FLOP/Byte，80% 带宽通常已经接近屋顶，优化空间主要是减少事务、向量化和 launch 开销。GEMM 有 tile 复用，同样 80% 带宽可能意味着计算/搬运比例还未调好，应该继续增大 tile、提升 Tensor Core 利用率或减少冗余访存，而不是把 DRAM 带宽当最终目标。",
+            "FP32 vector add 每元素 1 FLOP、读 A/B 并写 C 共 12 字节，I≈0.083 FLOP/Byte（FP16 约 0.167），80% 有效带宽通常已经接近它的屋顶，优化空间主要是减少事务、向量化和 launch 开销。GEMM 有 tile 复用，同样 80% 带宽可能意味着计算/搬运比例还未调好，应该继续增大 tile、提升 Tensor Core 利用率或减少冗余访存，而不是把 DRAM 带宽当最终目标。",
         },
         pitfall:
           "不要用“block 调到 256、shared memory 开到 48KB”当优化结论；必须有瓶颈分类和 profiler 指标。",
@@ -523,7 +523,7 @@ export const ROADMAP: RoadmapWeek[] = [
               "Pre-Norm 把归一化放在子层输入侧，让残差主路梯度更稳定，深层 Transformer 更容易训练；RMSNorm 去掉均值中心化，只按均方根缩放，计算更轻。SwiGLU MLP 把传统两层 FFN 变成门控路径：W_gate 与 W_up 两条投影逐元素乘后再经 W_down，用更少的激活参数获得更强表达能力。 residuals 负责传递梯度与恒等信息，Dropout 在预训练中提供正则。",
             bullets: [
               "Llama 风格 block：RMSNorm → Attention → 残差 → RMSNorm → SwiGLU MLP → 残差。",
-              "MLP 隐藏维常约为 4H 或 8/3×H（对齐后），参数主要来自 W_gate/W_up/W_down 三块矩阵。",
+              "传统 FFN 隐藏维常约为 4H；标准 SwiGLU 使用 W_gate/W_up/W_down 三块矩阵，为控制参数量通常把中间维取约 8/3H（按硬件对齐，例如 11008≈2.69×4096）。",
               "MoE 把单个 FFN 换成多个专家与 Router，每 token 只激活 top-k 专家；总参数按专家总数增长，激活参数按 top-k 增长。",
             ],
           },
@@ -854,7 +854,7 @@ export const ROADMAP: RoadmapWeek[] = [
           {
             heading: "一个 70B 方案如何起稿",
             body:
-              "假设 64×80GB、全量 Adam、70B 参数，静态训练状态约 80GB/卡（16B×70B/64≈17.5GB 的理想均摊还不含激活和通信；若并未真正切满会在单卡爆掉），所以通常要 DP/ZeRO-3 与 TP/PP 组合，并加入 activation checkpointing、gradient accumulation 与可能的 offload。单机 8 卡优先 TP=8；四机组成 32 卡 stage/TP 组，两个数据副本，再加 PP=2 或其他组合，最终要通过显存、通信、bubble 与 batch 的联合估算验证。",
+              "假设 64×80GB、全量混合精度 Adam、70B 参数：静态训练状态总量约 16–20B×70B≈1.12–1.4TB。若 64 卡能把它完全均摊且没有复制，平均约 17.5–21.9GB/卡；但 TP/PP 会复制部分参数或状态，ZeRO/FSDP 分片、通信 bucket、workspace 和激活还会继续占显存，所以不能据此认为 DDP 就放得下。一个可讨论的拓扑是 TP=8、PP=2、DP=4（共 64 卡），或把 TP/PP 与 ZeRO-3/FSDP 组合，再通过 activation checkpointing、gradient accumulation 和必要时的 offload 把每卡峰值压到 80GB 以内；最终要用显存账本、通信、bubble 与 micro-batch 试跑验证。",
             bullets: [
               "方案必须声明：模型并行度、每卡权重/状态/激活账本、global batch、micro-batch、optimizer 与精度。",
               "用空跑或短步 benchmark 测扩展效率，再做 profiler；不靠纸面数字直接上大任务。",
@@ -865,9 +865,9 @@ export const ROADMAP: RoadmapWeek[] = [
         formula: {
           label: "总 GPU 与有效 batch",
           expression:
-            "World = D × T × P（× E）　；　Global Batch ≈ Local Batch × D × GradAccum",
+            "World = T × P × D_fw（EP 通常从 DP 组内切出）　；　D_data = D_fw / E　；　Global Batch ≈ Local Batch × D_data × GradAccum",
           note:
-            "TP/PP/EP 不直接乘大数据并行；是否复制数据取决于具体训练框架和并行组定义。",
+            "D_fw 是框架的 data-parallel size，已经包含被切成 EP 的组，不能再额外乘 E；只有真正处理不同数据副本的 D_data 进入 global batch。若框架把 EP 独立于 DP 定义，应先按该框架文档重新映射符号。",
         },
         table: {
           title: "并行维度的放置原则",
@@ -1234,9 +1234,9 @@ export const ROADMAP: RoadmapWeek[] = [
         formula: {
           label: "投机解码的直觉上界",
           expression:
-            "Speedup ≈ 每轮平均接受 token 数 ÷ 每轮总成本（draft + verify）",
+            "Speedup ≈ E[每轮接受 token 数] × T_target_single_token / T_round(draft + verify)",
           note:
-            "接受率与 batch 形态是核心；不能只报“一次生成 5 个 token”，要扣掉草稿模型与验证成本。",
+            "分子与分母都以时间为量纲。T_target_single_token 是目标模型正常单 token 步时，T_round 是一轮 draft+verify 的时间；接受率与 batch 形态决定收益。",
         },
         interview: {
           question: "为什么投机解码在低并发长输出时更容易加速，在高并发大 batch 下反而可能变慢？",
@@ -2074,9 +2074,9 @@ export const ROADMAP: RoadmapWeek[] = [
         formula: {
           label: "单位经济",
           expression:
-            "Unit Cost = 期间总资源成本 ÷ 满足质量与 SLO 的有效请求 / 有效训练步",
+            "推理 Unit Cost = 期间总资源成本 ÷ 满足质量与 SLO 的有效请求数（或输出 token 数）；训练 Unit Cost = 期间总资源成本 ÷ 有效训练步",
           note:
-            "分母必须包含质量与 SLO 约束；把失败请求、超时请求、低质模型输出剔除后再比较才有意义。",
+            "推理和训练是两套互斥口径，不要写成一个连除公式。分母必须包含质量与 SLO 约束；失败请求、超时请求、低质模型输出和无效重跑应剔除后再比较。",
         },
         table: {
           title: "降本手段的 ROI 顺序",

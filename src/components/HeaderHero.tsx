@@ -39,7 +39,7 @@ interface HeaderProps {
   completedQuestions: number;
   overallPercent: number;
   onToggleTheme: () => void;
-  onOpenPalette: () => void;
+  onOpenPalette: (trigger: HTMLElement) => void;
   onNavigate: (id: string) => void;
 }
 
@@ -72,6 +72,7 @@ export function Header({
               key={item.id}
               type="button"
               className={activeSection === item.id ? "is-active" : ""}
+              aria-current={activeSection === item.id ? "page" : undefined}
               onClick={() => onNavigate(item.id)}
             >
               {item.label}
@@ -95,7 +96,7 @@ export function Header({
           <button
             className="icon-button search-trigger"
             type="button"
-            onClick={onOpenPalette}
+            onClick={(event) => onOpenPalette(event.currentTarget)}
             aria-label="打开全站搜索"
           >
             <Search size={18} />
@@ -327,6 +328,7 @@ export function MobileNav({
             key={item.id}
             type="button"
             className={activeSection === item.id ? "is-active" : ""}
+            aria-current={activeSection === item.id ? "page" : undefined}
             onClick={() => onNavigate(item.id)}
           >
             <Icon size={19} />

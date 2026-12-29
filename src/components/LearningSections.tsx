@@ -19,14 +19,24 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
+  useEffect,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { MODULES } from "../data/curriculum";
 import { QUESTIONS } from "../data/questions";
 import { ROADMAP } from "../data/roadmap";
 import { SOURCES } from "../data/sources";
+import {
+  focusTab,
+  getTabTargetIndex,
+} from "../lib/a11y";
+import {
+  focusElementWithoutScroll,
+  scrollElementIntoView,
+} from "../lib/motion";
 import type {
   KnowledgeModule,
   ModuleId,
@@ -94,12 +104,18 @@ interface RoadmapSectionProps {
   roadmapChecks: string[];
   onToggleTask: (id: string) => void;
   totalChapters: number;
+  focusRequest: {
+    weekId: string;
+    chapterId: string;
+    nonce: number;
+  } | null;
 }
 
 export function RoadmapSection({
   roadmapChecks,
   onToggleTask,
   totalChapters,
+  focusRequest,
 }: RoadmapSectionProps) {
   const [activeWeek, setActiveWeek] = useState(0);
   const [activeChapterId, setActiveChapterId] = useState(
@@ -116,11 +132,54 @@ export function RoadmapSection({
     setActiveChapterId(ROADMAP[index].chapters[0].id);
   };
 
+  useEffect(() => {
+    if (!focusRequest) return;
+    const weekIndex = ROADMAP.findIndex(
+      (item) => item.id === focusRequest.weekId,
+    );
+    const targetWeek = ROADMAP[weekIndex];
+    if (
+      weekIndex < 0 ||
+      !targetWeek?.chapters.some(
+        (chapter) => chapter.id === focusRequest.chapterId,
+      )
+    ) {
+      return;
+    }
+    setActiveWeek(weekIndex);
+    setActiveChapterId(focusRequest.chapterId);
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById(
+        `lesson-${focusRequest.weekId}-${focusRequest.chapterId}`,
+      );
+      scrollElementIntoView(target);
+      focusElementWithoutScroll(
+        target instanceof HTMLElement ? target : null,
+      );
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [focusRequest]);
+
   const jumpToChapter = (chapterId: string) => {
     setActiveChapterId(chapterId);
-    document
-      .getElementById(`lesson-${week.id}-${chapterId}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    scrollElementIntoView(
+      document.getElementById(`lesson-${week.id}-${chapterId}`),
+    );
+  };
+
+  const handleWeekTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    const targetIndex = getTabTargetIndex(
+      event.key,
+      index,
+      ROADMAP.length,
+    );
+    if (targetIndex === null) return;
+    event.preventDefault();
+    selectWeek(targetIndex);
+    focusTab(`week-tab-${ROADMAP[targetIndex].id}`);
   };
 
   return (
@@ -150,11 +209,17 @@ export function RoadmapSection({
             return (
               <button
                 key={item.id}
+                id={`week-tab-${item.id}`}
                 type="button"
                 role="tab"
                 aria-selected={activeWeek === index}
+                aria-controls="roadmap-panel"
+                tabIndex={activeWeek === index ? 0 : -1}
                 className={activeWeek === index ? "is-active" : ""}
                 onClick={() => selectWeek(index)}
+                onKeyDown={(event) =>
+                  handleWeekTabKeyDown(event, index)
+                }
               >
                 <span>{item.week}</span>
                 <strong>{item.theme}</strong>
@@ -166,7 +231,13 @@ export function RoadmapSection({
           })}
         </div>
 
-        <div className="roadmap-board">
+        <div
+          id="roadmap-panel"
+          className="roadmap-board"
+          role="tabpanel"
+          aria-labelledby={`week-tab-${week.id}`}
+          tabIndex={0}
+        >
           <div className="roadmap-brief">
             <span className="roadmap-week-label">
               {week.week} / {week.theme}
@@ -182,6 +253,9 @@ export function RoadmapSection({
                   type="button"
                   className={
                     activeChapterId === chapter.id ? "is-active" : ""
+                  }
+                  aria-current={
+                    activeChapterId === chapter.id ? "true" : undefined
                   }
                   onClick={() => jumpToChapter(chapter.id)}
                 >
@@ -261,6 +335,7 @@ function LessonCard({
   return (
     <article
       id={`lesson-${week.id}-${chapter.id}`}
+      tabIndex={-1}
       className={`lesson-card ${active ? "is-active" : ""} ${
         checked ? "is-checked" : ""
       }`}
@@ -447,6 +522,7 @@ export function KnowledgeMapSection({
                   key={module.id}
                   type="button"
                   className={`atlas-card ${selectedId === module.id ? "is-active" : ""}`}
+                  aria-pressed={selectedId === module.id}
                   style={style}
                   onClick={() => setSelectedId(module.id)}
                 >

@@ -16,8 +16,13 @@
   --hero-muted: #aeb8aa;
   --accent: #ff5d35;
   --accent-dark: #d83d19;
+  --accent-hover: #ff8062;
+  --accent-contrast: #151915;
   --teal: #0c8e84;
   --teal-soft: #dff5f1;
+  --success-bg: #08766d;
+  --success-ink: #ffffff;
+  --focus: #005fcc;
   --acid: #c9f45c;
   --blue: #2e62d6;
   --danger: #d94a57;
@@ -53,8 +58,13 @@
   --hero-muted: #a6b0a3;
   --accent: #ff6a43;
   --accent-dark: #ff805e;
+  --accent-hover: #ff8a6d;
+  --accent-contrast: #151915;
   --teal: #45c2b7;
   --teal-soft: #14332f;
+  --success-bg: #45c2b7;
+  --success-ink: #071411;
+  --focus: #8fc2ff;
   --acid: #c9f45c;
   --blue: #7292ee;
   --danger: #ff7b86;
@@ -108,8 +118,9 @@ a {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
-select:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--accent) 65%, transparent);
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 3px solid var(--focus);
   outline-offset: 3px;
 }
 
@@ -495,14 +506,14 @@ select:focus-visible {
 }
 
 .button--primary {
-  color: #fff;
+  color: var(--accent-contrast);
   background: var(--accent);
   border-color: var(--accent);
 }
 
 .button--primary:hover {
-  background: var(--accent-dark);
-  border-color: var(--accent-dark);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .button--ghost {
@@ -1266,10 +1277,11 @@ select:focus-visible {
   align-items: center;
   height: 25px;
   padding: 0 8px;
-  color: #fff;
+  color: var(--hero-ink);
   font-family: "Arial Black", sans-serif;
   font-size: 9px;
-  background: var(--lesson-accent);
+  background: var(--hero);
+  border: 1px solid var(--lesson-accent);
   border-radius: 4px;
 }
 
@@ -1659,9 +1671,9 @@ select:focus-visible {
 }
 
 .lesson-read-button.is-done {
-  color: #fff;
-  background: var(--teal);
-  border-color: var(--teal);
+  color: var(--success-ink);
+  background: var(--success-bg);
+  border-color: var(--success-bg);
 }
 
 /* Atlas */
@@ -2020,8 +2032,8 @@ select:focus-visible {
 }
 
 .search-field:focus-within {
-  border-color: var(--ink);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 8%, transparent);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 30%, transparent);
 }
 
 .search-field > svg {
@@ -2072,6 +2084,11 @@ select:focus-visible {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 7px;
+}
+
+.filter-group label:focus-within {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 30%, transparent);
 }
 
 .filter-group label > span {
@@ -2256,8 +2273,8 @@ select:focus-visible {
 }
 
 .question-state.is-done {
-  color: #fff;
-  background: var(--teal);
+  color: var(--success-ink);
+  background: var(--success-bg);
   border-radius: 50%;
 }
 
@@ -2309,6 +2326,65 @@ select:focus-visible {
   box-shadow: var(--shadow);
 }
 
+.question-stage--empty {
+  display: grid;
+  min-height: 520px;
+  place-items: center;
+}
+
+.question-empty-stage {
+  display: flex;
+  align-items: center;
+  max-width: 470px;
+  flex-direction: column;
+  padding: 44px 28px;
+  text-align: center;
+}
+
+.question-empty-stage__icon {
+  display: grid;
+  width: 64px;
+  height: 64px;
+  color: var(--accent-dark);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: 8px;
+  place-items: center;
+}
+
+.question-empty-stage > span:not(.question-empty-stage__icon) {
+  margin-top: 18px;
+  color: var(--accent-dark);
+  font-family: Consolas, monospace;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.question-empty-stage h3 {
+  margin: 7px 0 0;
+  font-family: "Arial Black", "Microsoft YaHei UI", sans-serif;
+  font-size: 21px;
+}
+
+.question-empty-stage p {
+  margin: 11px 0 21px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.question-empty-stage button {
+  min-height: 38px;
+  padding: 0 13px;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
 .question-stage__stripe {
   height: 5px;
   background: var(--module-accent);
@@ -2336,10 +2412,11 @@ select:focus-visible {
   align-items: center;
   height: 25px;
   padding: 0 8px;
-  color: #fff;
+  color: var(--hero-ink);
   font-family: "Arial Black", sans-serif;
   font-size: 9px;
-  background: var(--module-accent);
+  background: var(--hero);
+  border: 1px solid var(--module-accent);
   border-radius: 4px;
 }
 
@@ -2759,9 +2836,9 @@ select:focus-visible {
 }
 
 .master-button.is-done {
-  color: #fff;
-  background: var(--teal);
-  border-color: var(--teal);
+  color: var(--success-ink);
+  background: var(--success-bg);
+  border-color: var(--success-bg);
 }
 
 /* Radar */
@@ -3149,10 +3226,11 @@ select:focus-visible {
   display: grid;
   width: 20px;
   height: 20px;
-  color: #fff;
+  color: var(--hero-ink);
   font-family: Consolas, monospace;
   font-size: 8px;
-  background: var(--company-accent);
+  background: var(--hero);
+  border: 1px solid var(--company-accent);
   border-radius: 4px;
   content: counter(company-question, decimal-leading-zero);
   place-items: center;
@@ -3415,7 +3493,7 @@ select:focus-visible {
 
 .source-tabs button:hover,
 .source-tabs button.is-active {
-  color: #fff;
+  color: var(--surface);
   background: var(--ink);
   border-color: var(--ink);
 }
@@ -3828,6 +3906,10 @@ select:focus-visible {
   color: var(--accent);
 }
 
+.palette-search:focus-within {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
 .palette-search input {
   flex: 1;
   min-width: 0;
@@ -3888,6 +3970,11 @@ select:focus-visible {
 
 .palette-results > button:hover {
   background: var(--surface-2);
+}
+
+.palette-results > button.is-active {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .palette-index {

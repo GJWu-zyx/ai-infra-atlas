@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useRef,
   useState,
 } from "react";
 import { CommandPalette, Footer } from "./components/Chrome";
@@ -16,28 +17,37 @@ import {
   KnowledgeMapSection,
   RoadmapSection,
 } from "./components/LearningSections";
-import { QuestionBankSection } from "./components/QuestionBank";
+import {
+  QuestionBankSection,
+  type QuestionStatusFilter,
+} from "./components/QuestionBank";
 import {
   InterviewRadarSection,
   SourcesSection,
 } from "./components/RadarSources";
 import { QUESTIONS } from "./data/questions";
 import { ROADMAP } from "./data/roadmap";
+import { focusElementWithoutScroll, scrollToSection } from "./lib/motion";
+import {
+  clampPercent,
+  EMPTY_PROGRESS,
+  getBrowserStorage,
+  parseProgress,
+  PROGRESS_STORAGE_KEY,
+  readStorage,
+  serializeProgress,
+  THEME_STORAGE_KEY,
+  writeStorage,
+} from "./lib/progress";
 import type {
+  Difficulty,
   ModuleId,
   ProgressState,
   Question,
   SourceItem,
 } from "./types";
 
-const STORAGE_KEY = "ai-infra-atlas-progress-v1";
-const THEME_KEY = "ai-infra-atlas-theme";
-const EMPTY_PROGRESS: ProgressState = {
-  mastered: [],
-  bookmarks: [],
-  roadmap: [],
-};
-
+const VALID_QUESTION_IDS = new Set(QUESTIONS.map((question) => question.id));
 const VALID_ROADMAP_IDS = new Set(
   ROADMAP.flatMap((week) =>
     week.chapters.map((chapter) => `${week.id}:${chapter.id}`),
@@ -45,38 +55,21 @@ const VALID_ROADMAP_IDS = new Set(
 );
 
 function loadProgress(): ProgressState {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return EMPTY_PROGRESS;
-    const parsed = JSON.parse(raw) as Partial<ProgressState>;
-    return {
-      mastered: Array.isArray(parsed.mastered) ? parsed.mastered : [],
-      bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
-      roadmap: Array.isArray(parsed.roadmap)
-        ? parsed.roadmap.filter((id) => VALID_ROADMAP_IDS.has(id))
-        : [],
-    };
-  } catch {
-    return EMPTY_PROGRESS;
-  }
+  const storage = getBrowserStorage();
+  const raw = storage
+    ? readStorage(storage, PROGRESS_STORAGE_KEY)
+    : null;
+  return parseProgress(raw, VALID_QUESTION_IDS, VALID_ROADMAP_IDS);
 }
 
 function getInitialTheme(): Theme {
-  const saved = window.localStorage.getItem(THEME_KEY);
+  const storage = getBrowserStorage();
+  const saved = storage ? readStorage(storage, THEME_STORAGE_KEY) : null;
   if (saved === "light" || saved === "dark") return saved;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches
+  return typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
     ? "dark"
     : "light";
-}
-
-function scrollToSection(id: string) {
-  document
-    .getElementById(id)
-    ?.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-function percent(value: number, total: number) {
-  return total === 0 ? 0 : Math.round((value / total) * 100);
 }
 
 function App() {
@@ -89,18 +82,54 @@ function App() {
   const [questionModule, setQuestionModule] = useState<ModuleId | "all">(
     "all",
   );
+  const [questionQuery, setQuestionQuery] = useState("");
+  const [questionDifficulty, setQuestionDifficulty] = useState<
+    Difficulty | "all"
+  >("all");
+  const [questionStatus, setQuestionStatus] =
+    useState<QuestionStatusFilter>("all");
   const [answerOpen, setAnswerOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteOpener, setPaletteOpener] = useState<HTMLElement | null>(null);
+  const [roadmapFocusRequest, setRoadmapFocusRequest] = useState<{
+    weekId: string;
+    chapterId: string;
+    nonce: number;
+  } | null>(null);
+  const focusCleanupRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
-    window.localStorage.setItem(THEME_KEY, theme);
+    const storage = getBrowserStorage();
+    if (storage) writeStorage(storage, THEME_STORAGE_KEY, theme);
   }, [theme]);
 
   useEffect(() => {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
+    const storage = getBrowserStorage();
+    if (storage) {
+      writeStorage(storage, PROGRESS_STORAGE_KEY, serializeProgress(progress));
+    }
   }, [progress]);
+
+  useEffect(() => {
+    if (paletteOpen || !paletteOpener) return;
+    const opener = paletteOpener;
+    const frame = window.requestAnimationFrame(() => {
+      opener.focus({ preventScroll: true });
+      setPaletteOpener(null);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [paletteOpen, paletteOpener]);
+
+  useEffect(
+    () => () => {
+      if (focusCleanupRef.current !== null) {
+        window.clearTimeout(focusCleanupRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const sections = NAV_ITEMS.map((item) =>
@@ -123,33 +152,83 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setPaletteOpen((open) => !open);
+        if (paletteOpen) {
+          setPaletteOpen(false);
+        } else {
+          const active = document.activeElement;
+          setPaletteOpener(
+            active instanceof HTMLElement && active !== document.body
+              ? active
+              : document.querySelector<HTMLElement>(".search-trigger"),
+          );
+          setPaletteOpen(true);
+        }
       }
-      if (event.key === "Escape") setPaletteOpen(false);
+      if (event.key === "Escape" && paletteOpen) setPaletteOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [paletteOpen]);
 
   const completedQuestions = progress.mastered.length;
   const completedRoadmap = progress.roadmap.length;
-  const overallPercent = percent(
+  const overallPercent = clampPercent(
     completedQuestions + completedRoadmap,
     QUESTIONS.length + TOTAL_ROADMAP_CHAPTERS,
   );
 
+  const scheduleTargetFocus = (selector: string) => {
+    if (focusCleanupRef.current !== null) {
+      window.clearTimeout(focusCleanupRef.current);
+    }
+    focusCleanupRef.current = window.setTimeout(() => {
+      focusElementWithoutScroll(
+        document.querySelector<HTMLElement>(selector),
+      );
+      focusCleanupRef.current = null;
+    }, 60);
+  };
+
   const focusQuestion = (question: Question, openAnswer = true) => {
+    setPaletteOpener(null);
+    setQuestionQuery("");
+    setQuestionDifficulty("all");
+    setQuestionStatus("all");
     setQuestionModule(question.module);
     setActiveQuestionId(question.id);
     setAnswerOpen(openAnswer);
     setPaletteOpen(false);
-    window.setTimeout(() => scrollToSection("questions"), 10);
+    window.setTimeout(() => {
+      scrollToSection("questions");
+      scheduleTargetFocus(".question-stage");
+    }, 10);
   };
 
   const focusModule = (moduleId: ModuleId) => {
+    setPaletteOpener(null);
+    const firstQuestion = QUESTIONS.find(
+      (question) => question.module === moduleId,
+    );
+    setQuestionQuery("");
+    setQuestionDifficulty("all");
+    setQuestionStatus("all");
     setQuestionModule(moduleId);
+    if (firstQuestion) setActiveQuestionId(firstQuestion.id);
     setPaletteOpen(false);
-    window.setTimeout(() => scrollToSection("questions"), 10);
+    window.setTimeout(() => {
+      scrollToSection("questions");
+      scheduleTargetFocus(".question-stage");
+    }, 10);
+  };
+
+  const focusLesson = (weekId: string, chapterId: string) => {
+    setPaletteOpener(null);
+    setRoadmapFocusRequest({
+      weekId,
+      chapterId,
+      nonce: Date.now(),
+    });
+    setPaletteOpen(false);
   };
 
   const handleRandomQuestion = () => {
@@ -193,8 +272,9 @@ function App() {
   };
 
   return (
-    <div className="app-shell">
-      <Header
+    <>
+      <div className="app-shell" inert={paletteOpen}>
+        <Header
         theme={theme}
         activeSection={activeSection}
         completedQuestions={completedQuestions}
@@ -202,11 +282,14 @@ function App() {
         onToggleTheme={() =>
           setTheme((value) => (value === "light" ? "dark" : "light"))
         }
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPalette={(trigger) => {
+          setPaletteOpener(trigger);
+          setPaletteOpen(true);
+        }}
         onNavigate={scrollToSection}
       />
 
-      <main>
+        <main>
         <Hero
           completedQuestions={completedQuestions}
           overallPercent={overallPercent}
@@ -224,6 +307,7 @@ function App() {
           roadmapChecks={progress.roadmap}
           onToggleTask={toggleRoadmapTask}
           totalChapters={TOTAL_ROADMAP_CHAPTERS}
+          focusRequest={roadmapFocusRequest}
         />
 
         <KnowledgeMapSection onFocusModule={focusModule} />
@@ -233,6 +317,12 @@ function App() {
           setActiveId={setActiveQuestionId}
           moduleFilter={questionModule}
           setModuleFilter={setQuestionModule}
+          query={questionQuery}
+          setQuery={setQuestionQuery}
+          difficulty={questionDifficulty}
+          setDifficulty={setQuestionDifficulty}
+          status={questionStatus}
+          setStatus={setQuestionStatus}
           answerOpen={answerOpen}
           setAnswerOpen={setAnswerOpen}
           mastered={progress.mastered}
@@ -245,19 +335,20 @@ function App() {
         <InterviewRadarSection />
 
         <SourcesSection />
-      </main>
+        </main>
 
-      <Footer
+        <Footer
         onNavigate={scrollToSection}
         onReset={resetProgress}
         completedQuestions={completedQuestions}
         completedRoadmap={completedRoadmap}
       />
 
-      <MobileNav
+        <MobileNav
         activeSection={activeSection}
         onNavigate={scrollToSection}
       />
+      </div>
 
       {paletteOpen && (
         <CommandPalette
@@ -265,13 +356,14 @@ function App() {
           onClose={() => setPaletteOpen(false)}
           onSelectQuestion={focusQuestion}
           onSelectModule={focusModule}
+          onSelectLesson={focusLesson}
           onSelectSource={(source: SourceItem) => {
             window.open(source.url, "_blank", "noopener,noreferrer");
             setPaletteOpen(false);
           }}
         />
       )}
-    </div>
+    </>
   );
 }
 

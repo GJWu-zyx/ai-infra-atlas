@@ -12,6 +12,7 @@ import {
   useMemo,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import {
   ANSWER_FRAMEWORK,
@@ -20,6 +21,7 @@ import {
   ROLE_TRACKS,
 } from "../data/curriculum";
 import { SOURCES } from "../data/sources";
+import { focusTab, getTabTargetIndex } from "../lib/a11y";
 import type {
   CompanyProfile,
   SourceItem,
@@ -31,6 +33,21 @@ export function InterviewRadarSection() {
   const [activeCompanyId, setActiveCompanyId] = useState(COMPANIES[0].id);
   const company =
     COMPANIES.find((item) => item.id === activeCompanyId) ?? COMPANIES[0];
+  const handleCompanyTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    const targetIndex = getTabTargetIndex(
+      event.key,
+      index,
+      COMPANIES.length,
+    );
+    if (targetIndex === null) return;
+    event.preventDefault();
+    const target = COMPANIES[targetIndex];
+    setActiveCompanyId(target.id);
+    focusTab(`company-tab-${target.id}`);
+  };
 
   return (
     <section id="radar" className="content-section radar-section">
@@ -123,24 +140,33 @@ export function InterviewRadarSection() {
 
         <div className="company-radar">
           <div className="company-tabs" role="tablist" aria-label="目标团队">
-            {COMPANIES.map((item) => (
+            {COMPANIES.map((item, index) => (
               <button
                 key={item.id}
+                id={`company-tab-${item.id}`}
                 type="button"
                 role="tab"
                 aria-selected={item.id === activeCompanyId}
+                aria-controls="company-panel"
+                tabIndex={item.id === activeCompanyId ? 0 : -1}
                 className={item.id === activeCompanyId ? "is-active" : ""}
                 style={
                   { "--company-accent": item.accent } as CSSProperties
                 }
                 onClick={() => setActiveCompanyId(item.id)}
+                onKeyDown={(event) =>
+                  handleCompanyTabKeyDown(event, index)
+                }
               >
                 <span>{item.name}</span>
                 <small>{item.reports}</small>
               </button>
             ))}
           </div>
-          <CompanyPanel company={company} />
+          <CompanyPanel
+            company={company}
+            labelledBy={`company-tab-${company.id}`}
+          />
         </div>
 
         <div className="track-section">
@@ -208,10 +234,20 @@ export function InterviewRadarSection() {
   );
 }
 
-function CompanyPanel({ company }: { company: CompanyProfile }) {
+function CompanyPanel({
+  company,
+  labelledBy,
+}: {
+  company: CompanyProfile;
+  labelledBy: string;
+}) {
   return (
     <article
+      id="company-panel"
       className="company-panel"
+      role="tabpanel"
+      aria-labelledby={labelledBy}
+      tabIndex={0}
       style={{ "--company-accent": company.accent } as CSSProperties}
     >
       <div className="company-panel__identity">
@@ -317,7 +353,11 @@ export function SourcesSection() {
         />
 
         <div className="source-controls">
-          <div className="source-tabs">
+          <div
+            className="source-tabs"
+            role="group"
+            aria-label="按来源类型筛选"
+          >
             {(
               ["all", "面经题库", "系统设计", "官方文档", "经典论文"] as const
             ).map((item) => (
@@ -325,6 +365,7 @@ export function SourcesSection() {
                 key={item}
                 type="button"
                 className={type === item ? "is-active" : ""}
+                aria-pressed={type === item}
                 onClick={() => setType(item)}
               >
                 {item === "all" ? "全部来源" : item}
@@ -334,6 +375,7 @@ export function SourcesSection() {
           </div>
           <label className="search-field source-search">
             <Search size={17} />
+            <span className="sr-only">搜索来源</span>
             <input
               value={query}
               onChange={(event) => setQuery(event.target.value)}

@@ -26,12 +26,12 @@ import {
 import {
   useEffect,
   useMemo,
-  useState,
   type CSSProperties,
 } from "react";
 import { MODULES } from "../data/curriculum";
 import { QUESTIONS } from "../data/questions";
 import { SOURCES } from "../data/sources";
+import { clampPercent } from "../lib/progress";
 import type {
   Difficulty,
   KnowledgeModule,
@@ -40,7 +40,7 @@ import type {
 } from "../types";
 import { SectionHeading } from "./LearningSections";
 
-type QuestionStatusFilter = "all" | "todo" | "mastered" | "bookmarked";
+export type QuestionStatusFilter = "all" | "todo" | "mastered" | "bookmarked";
 
 const MODULE_ICONS: Record<ModuleId, LucideIcon> = {
   "gpu-cuda": Cpu,
@@ -61,15 +61,17 @@ const SOURCE_MAP = Object.fromEntries(
   SOURCES.map((source) => [source.id, source]),
 ) as Record<string, SourceItem>;
 
-function percent(value: number, total: number) {
-  return total === 0 ? 0 : Math.round((value / total) * 100);
-}
-
 interface QuestionBankProps {
   activeId: string;
   setActiveId: (id: string) => void;
   moduleFilter: ModuleId | "all";
   setModuleFilter: (id: ModuleId | "all") => void;
+  query: string;
+  setQuery: (query: string) => void;
+  difficulty: Difficulty | "all";
+  setDifficulty: (difficulty: Difficulty | "all") => void;
+  status: QuestionStatusFilter;
+  setStatus: (status: QuestionStatusFilter) => void;
   answerOpen: boolean;
   setAnswerOpen: (open: boolean) => void;
   mastered: string[];
@@ -84,6 +86,12 @@ export function QuestionBankSection({
   setActiveId,
   moduleFilter,
   setModuleFilter,
+  query,
+  setQuery,
+  difficulty,
+  setDifficulty,
+  status,
+  setStatus,
   answerOpen,
   setAnswerOpen,
   mastered,
@@ -92,10 +100,6 @@ export function QuestionBankSection({
   onToggleBookmark,
   onRandom,
 }: QuestionBankProps) {
-  const [difficulty, setDifficulty] = useState<Difficulty | "all">("all");
-  const [status, setStatus] = useState<QuestionStatusFilter>("all");
-  const [query, setQuery] = useState("");
-
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
     return QUESTIONS.filter((question) => {
@@ -130,19 +134,34 @@ export function QuestionBankSection({
   }, [activeId, filtered, setActiveId]);
 
   const activeQuestion =
-    QUESTIONS.find((question) => question.id === activeId) ??
+    filtered.find((question) => question.id === activeId) ??
     filtered[0] ??
-    QUESTIONS[0];
-  const activeIndex = QUESTIONS.findIndex(
-    (question) => question.id === activeQuestion.id,
-  );
-  const activeModule = MODULE_MAP[activeQuestion.module];
-  const ActiveIcon = MODULE_ICONS[activeQuestion.module];
-  const isMastered = mastered.includes(activeQuestion.id);
-  const isBookmarked = bookmarks.includes(activeQuestion.id);
-  const currentFilteredIndex = filtered.findIndex(
-    (question) => question.id === activeQuestion.id,
-  );
+    null;
+  const activeIndex = activeQuestion
+    ? QUESTIONS.findIndex((question) => question.id === activeQuestion.id)
+    : -1;
+  const activeModule = activeQuestion
+    ? MODULE_MAP[activeQuestion.module]
+    : MODULE_MAP.inference;
+  const ActiveIcon = activeQuestion
+    ? MODULE_ICONS[activeQuestion.module]
+    : Search;
+  const isMastered = activeQuestion
+    ? mastered.includes(activeQuestion.id)
+    : false;
+  const isBookmarked = activeQuestion
+    ? bookmarks.includes(activeQuestion.id)
+    : false;
+  const currentFilteredIndex = activeQuestion
+    ? filtered.findIndex((question) => question.id === activeQuestion.id)
+    : -1;
+
+  const resetFilters = () => {
+    setQuery("");
+    setDifficulty("all");
+    setStatus("all");
+    setModuleFilter("all");
+  };
 
   const moveQuestion = (direction: -1 | 1) => {
     if (filtered.length === 0) return;
@@ -171,7 +190,7 @@ export function QuestionBankSection({
               <div className="progress-track">
                 <span
                   style={{
-                    width: `${percent(mastered.length, QUESTIONS.length)}%`,
+                    width: `${clampPercent(mastered.length, QUESTIONS.length)}%`,
                   }}
                 />
               </div>
@@ -198,7 +217,7 @@ export function QuestionBankSection({
               </button>
             )}
           </label>
-          <div className="filter-group">
+          <div className="filter-group" role="group" aria-label="筛选题目">
             <label>
               <span>难度</span>
               <select
@@ -238,10 +257,15 @@ export function QuestionBankSection({
           </button>
         </div>
 
-        <div className="module-filter-row" aria-label="按知识模块筛选">
+        <div
+          className="module-filter-row"
+          role="group"
+          aria-label="按知识模块筛选"
+        >
           <button
             type="button"
             className={moduleFilter === "all" ? "is-active" : ""}
+            aria-pressed={moduleFilter === "all"}
             onClick={() => setModuleFilter("all")}
           >
             全部 <span>{QUESTIONS.length}</span>
@@ -251,6 +275,7 @@ export function QuestionBankSection({
               key={module.id}
               type="button"
               className={moduleFilter === module.id ? "is-active" : ""}
+              aria-pressed={moduleFilter === module.id}
               style={{ "--module-accent": module.accent } as CSSProperties}
               onClick={() => setModuleFilter(module.id)}
             >
@@ -282,8 +307,11 @@ export function QuestionBankSection({
                       key={question.id}
                       type="button"
                       className={`question-list-item ${
-                        question.id === activeQuestion.id ? "is-active" : ""
+                        question.id === activeQuestion?.id ? "is-active" : ""
                       }`}
+                      aria-current={
+                        question.id === activeQuestion?.id ? "true" : undefined
+                      }
                       onClick={() => {
                         setActiveId(question.id);
                         setAnswerOpen(true);
@@ -304,7 +332,14 @@ export function QuestionBankSection({
                       <span
                         className={`question-state ${done ? "is-done" : ""}`}
                       >
-                        {done ? <Check size={14} /> : <Circle size={13} />}
+                        <span className="sr-only">
+                          {done ? "已掌握" : "未掌握"}
+                        </span>
+                        {done ? (
+                          <Check size={14} aria-hidden="true" />
+                        ) : (
+                          <Circle size={13} aria-hidden="true" />
+                        )}
                       </span>
                     </button>
                   );
@@ -316,12 +351,7 @@ export function QuestionBankSection({
                   <p>换一个关键词，或清空筛选条件。</p>
                   <button
                     type="button"
-                    onClick={() => {
-                      setQuery("");
-                      setDifficulty("all");
-                      setStatus("all");
-                      setModuleFilter("all");
-                    }}
+                    onClick={resetFilters}
                   >
                     重置筛选
                   </button>
@@ -330,12 +360,14 @@ export function QuestionBankSection({
             </div>
           </aside>
 
-          <article
-            className="question-stage"
-            style={
-              { "--module-accent": activeModule.accent } as CSSProperties
-            }
-          >
+          {activeQuestion ? (
+            <article
+              className="question-stage"
+              tabIndex={-1}
+              style={
+                { "--module-accent": activeModule.accent } as CSSProperties
+              }
+            >
             <div className="question-stage__stripe" />
             <div className="question-meta">
               <div className="question-meta__left">
@@ -516,7 +548,27 @@ export function QuestionBankSection({
                 {isMastered ? "已掌握" : "标记为已掌握"}
               </button>
             </div>
-          </article>
+            </article>
+          ) : (
+            <article
+              className="question-stage question-stage--empty"
+              tabIndex={-1}
+            >
+              <div className="question-empty-stage">
+                <span className="question-empty-stage__icon">
+                  <Search size={30} />
+                </span>
+                <span>NO MATCHED QUESTION</span>
+                <h3>当前筛选条件下没有题目</h3>
+                <p>
+                  右侧不会展示或操作被筛掉的题，也不会改动你的掌握进度。调整搜索词或重置筛选后继续。
+                </p>
+                <button type="button" onClick={resetFilters}>
+                  重置全部筛选
+                </button>
+              </div>
+            </article>
+          )}
         </div>
       </div>
     </section>

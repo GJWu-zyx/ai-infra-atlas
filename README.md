@@ -19,9 +19,12 @@
 
 ## 本地运行
 
+需要 Node.js 24 或更高版本（数据校验脚本直接使用 Node 原生 TypeScript 类型擦除）。
+
 ```bash
-npm install
+npm ci
 npm run lint:data
+npm test
 npm run dev
 ```
 
