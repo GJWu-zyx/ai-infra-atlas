@@ -42,11 +42,39 @@ export interface Question {
   sourceIds: string[];
 }
 
-export interface RoadmapDay {
-  day: string;
+export interface RoadmapReading {
+  heading: string;
+  body: string;
+  bullets?: string[];
+}
+
+export interface RoadmapTable {
   title: string;
-  task: string;
-  output: string;
+  headers: [string, string, string];
+  rows: Array<[string, string, string]>;
+}
+
+export interface RoadmapChapter {
+  id: string;
+  index: string;
+  title: string;
+  minutes: number;
+  level: "基础" | "核心" | "高频" | "进阶";
+  summary: string;
+  readings: RoadmapReading[];
+  formula?: {
+    label: string;
+    expression: string;
+    note: string;
+  };
+  table?: RoadmapTable;
+  interview: {
+    question: string;
+    answer: string;
+  };
+  pitfall: string;
+  takeaway: string;
+  sourceIds: string[];
 }
 
 export interface RoadmapWeek {
@@ -56,7 +84,7 @@ export interface RoadmapWeek {
   subtitle: string;
   theme: string;
   outcome: string;
-  days: RoadmapDay[];
+  chapters: RoadmapChapter[];
 }
 
 export interface CompanyProfile {

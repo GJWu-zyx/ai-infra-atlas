@@ -70,7 +70,7 @@ export function Footer({
           <div>
             <span>本地学习记录</span>
             <strong>
-              {completedQuestions} 题 · {completedRoadmap} 任务
+              {completedQuestions} 题 · {completedRoadmap} 章节
             </strong>
           </div>
           <button type="button" onClick={onReset}>

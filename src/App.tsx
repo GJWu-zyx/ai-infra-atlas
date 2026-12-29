@@ -9,7 +9,7 @@ import {
   MobileNav,
   NAV_ITEMS,
   OverviewBand,
-  TOTAL_ROADMAP_TASKS,
+  TOTAL_ROADMAP_CHAPTERS,
   type Theme,
 } from "./components/HeaderHero";
 import {
@@ -22,6 +22,7 @@ import {
   SourcesSection,
 } from "./components/RadarSources";
 import { QUESTIONS } from "./data/questions";
+import { ROADMAP } from "./data/roadmap";
 import type {
   ModuleId,
   ProgressState,
@@ -37,6 +38,12 @@ const EMPTY_PROGRESS: ProgressState = {
   roadmap: [],
 };
 
+const VALID_ROADMAP_IDS = new Set(
+  ROADMAP.flatMap((week) =>
+    week.chapters.map((chapter) => `${week.id}:${chapter.id}`),
+  ),
+);
+
 function loadProgress(): ProgressState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -45,7 +52,9 @@ function loadProgress(): ProgressState {
     return {
       mastered: Array.isArray(parsed.mastered) ? parsed.mastered : [],
       bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
-      roadmap: Array.isArray(parsed.roadmap) ? parsed.roadmap : [],
+      roadmap: Array.isArray(parsed.roadmap)
+        ? parsed.roadmap.filter((id) => VALID_ROADMAP_IDS.has(id))
+        : [],
     };
   } catch {
     return EMPTY_PROGRESS;
@@ -126,7 +135,7 @@ function App() {
   const completedRoadmap = progress.roadmap.length;
   const overallPercent = percent(
     completedQuestions + completedRoadmap,
-    QUESTIONS.length + TOTAL_ROADMAP_TASKS,
+    QUESTIONS.length + TOTAL_ROADMAP_CHAPTERS,
   );
 
   const focusQuestion = (question: Question, openAnswer = true) => {
@@ -214,7 +223,7 @@ function App() {
         <RoadmapSection
           roadmapChecks={progress.roadmap}
           onToggleTask={toggleRoadmapTask}
-          totalTasks={TOTAL_ROADMAP_TASKS}
+          totalChapters={TOTAL_ROADMAP_CHAPTERS}
         />
 
         <KnowledgeMapSection onFocusModule={focusModule} />

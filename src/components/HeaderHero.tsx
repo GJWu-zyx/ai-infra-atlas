@@ -16,8 +16,8 @@ import {
 import type { CSSProperties } from "react";
 import {
   REPORT_STATS,
-  ROADMAP,
 } from "../data/curriculum";
+import { ROADMAP } from "../data/roadmap";
 import { QUESTIONS } from "../data/questions";
 import { MODULES } from "../data/curriculum";
 import { SOURCES } from "../data/sources";
@@ -231,8 +231,8 @@ function Metric({ value, unit, label }: { value: string; unit: string; label: st
   );
 }
 
-export const TOTAL_ROADMAP_TASKS = ROADMAP.reduce(
-  (sum, week) => sum + week.days.length,
+export const TOTAL_ROADMAP_CHAPTERS = ROADMAP.reduce(
+  (sum, week) => sum + week.chapters.length,
   0,
 );
 
@@ -259,7 +259,7 @@ export function OverviewBand({
       icon: Route,
       kicker: "01 / ROADMAP",
       title: "四周学习路线",
-      text: `${completedRoadmap}/${TOTAL_ROADMAP_TASKS} 个任务已完成`,
+      text: `${completedRoadmap}/${TOTAL_ROADMAP_CHAPTERS} 节讲义已读`,
     },
     {
       target: "atlas",

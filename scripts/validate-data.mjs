@@ -1,5 +1,6 @@
 import { MODULES } from "../src/data/curriculum.ts";
 import { QUESTIONS } from "../src/data/questions.ts";
+import { ROADMAP } from "../src/data/roadmap.ts";
 import { SOURCES } from "../src/data/sources.ts";
 
 const errors = [];
@@ -21,6 +22,7 @@ const moduleIdList = MODULES.map((module) => module.id);
 assert(MODULES.length === 8, `Expected 8 modules, received ${MODULES.length}`);
 assert(QUESTIONS.length === 42, `Expected 42 questions, received ${QUESTIONS.length}`);
 assert(SOURCES.length === 28, `Expected 28 sources, received ${SOURCES.length}`);
+assert(ROADMAP.length === 4, `Expected 4 roadmap weeks, received ${ROADMAP.length}`);
 
 for (const id of duplicates(moduleIdList)) errors.push(`Duplicate module id: ${id}`);
 for (const id of duplicates(questionIds)) errors.push(`Duplicate question id: ${id}`);
@@ -46,6 +48,26 @@ for (const source of SOURCES) {
   assert(source.tags.length >= 2, `Source ${source.id} needs at least 2 tags`);
 }
 
+const chapterIds = [];
+for (const week of ROADMAP) {
+  assert(week.chapters.length === 5, `Roadmap ${week.id} expected 5 chapters, received ${week.chapters.length}`);
+  for (const chapter of week.chapters) {
+    chapterIds.push(`${week.id}:${chapter.id}`);
+    assert(chapter.readings.length >= 2, `Chapter ${chapter.id} needs at least 2 readings`);
+    assert(Boolean(chapter.formula || chapter.table), `Chapter ${chapter.id} needs a formula or table`);
+    assert(chapter.interview.question.length > 8, `Chapter ${chapter.id} needs an interview question`);
+    assert(chapter.interview.answer.length > 30, `Chapter ${chapter.id} needs a detailed interview answer`);
+    assert(chapter.pitfall.length > 20, `Chapter ${chapter.id} needs a detailed pitfall`);
+    assert(chapter.sourceIds.length >= 2, `Chapter ${chapter.id} needs at least 2 sources`);
+    for (const sourceId of chapter.sourceIds) {
+      assert(sourceIds.has(sourceId), `Chapter ${chapter.id} references unknown source ${sourceId}`);
+    }
+  }
+}
+
+for (const id of duplicates(chapterIds)) errors.push(`Duplicate roadmap chapter id: ${id}`);
+assert(chapterIds.length === 20, `Expected 20 roadmap chapters, received ${chapterIds.length}`);
+
 if (errors.length > 0) {
   console.error(`Data validation failed with ${errors.length} issue(s):`);
   for (const error of errors) console.error(`- ${error}`);
@@ -53,5 +75,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `Data OK: ${MODULES.length} modules, ${QUESTIONS.length} questions, ${SOURCES.length} sources.`,
+  `Data OK: ${MODULES.length} modules, ${QUESTIONS.length} questions, ${SOURCES.length} sources, ${chapterIds.length} roadmap chapters.`,
 );

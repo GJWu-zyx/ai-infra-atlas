@@ -1,0 +1,1084 @@
+import type { RoadmapWeek } from "../types";
+
+export const ROADMAP: RoadmapWeek[] = [
+  {
+    id: "week-1",
+    week: "W01",
+    title: "地基：先把账算对",
+    subtitle: "Transformer → GPU → Roofline → 显存账本",
+    theme: "性能直觉",
+    outcome:
+      "看到任意模型和卡型，都能先画推理链路、判断计算受限还是带宽受限，并独立算出权重、KV Cache、训练状态与激活的显存数量级。",
+    chapters: [
+      {
+        id: "inference-shape",
+        index: "1.1",
+        title: "Transformer 推理链路与张量形状",
+        minutes: 18,
+        level: "基础",
+        summary:
+          "LLM 推理的主干只有三件事：把 token 变成隐藏状态、用 Attention 在上下文间交换信息、用 MLP 做逐 token 的非线性变换。Prefill 与 Decode 的差别不在数学公式，而在每一步喂进去多少 token。",
+        readings: [
+          {
+            heading: "从 token 到一句话：一层 Decoder 做了什么",
+            body:
+              "输入通常写成 [B, S]，B 是并行序列数，S 是当前处理的 token 数，隐藏维度为 H。投影得到 Q/K/V 后，每个 head 的最后一维是 d_head，通常会满足 H = H_q × d_head。Attention 先算 QKᵀ / √d_head，加 causal mask 和 softmax，再乘 V；随后经过输出投影、残差、RMSNorm/LayerNorm 和宽度约 4H 的 SwiGLU/MLP。最后按词表维 V 输出 logits。",
+            bullets: [
+              "MHA：Q 有 H_q 个 head，K/V 也各有 H_q 个 head。",
+              "GQA：多个 Q head 共享一组 K/V head，KV Cache 随 H_kv 缩小。",
+              "残差与归一化不改变形状；真正改变“容量账本”的是 Attention 的 KV 历史和 MLP 权重。",
+            ],
+          },
+          {
+            heading: "Prefill 与 Decode 如何共用同一套参数",
+            body:
+              "Prefill 一次把 S 个 prompt token 送进模型，矩阵乘的形状里带 S，因此 GPU 算力利用率高；同时把所有层的 K/V 写入缓存。Decode 每轮只输入最新 1 个 token，但每一层都要读取历史 K/V，再把当前 K/V 追加到缓存。参数完全相同，变化的是 M 维：Prefill 的 M=S，Decode 的 M=1。",
+            bullets: [
+              "Attention 中 QKᵀ 的显式形状约为 [B, H_q, S, S]；FlashAttention 会避免把它整体写回 HBM。",
+              "生成第 t 个 token 时，当前 token 的 K/V 也必须进入缓存，供后续 token 使用。",
+              "采样发生在最后一层 logits 之后；temperature、top-p、top-k 只改变下一个 token 的分布，不改变模型主干。",
+            ],
+          },
+        ],
+        formula: {
+          label: "最常用的形状账本",
+          expression:
+            "Q ∈ R^(B×H_q×S×d_head)　K,V ∈ R^(B×H_kv×S×d_head)",
+          note:
+            "Prefill 的 S 是 prompt 长度；Decode 的当前步 S=1，但 Attention 仍会读取与历史总长度相关的 K/V。",
+        },
+        table: {
+          title: "Prefill 与 Decode 的第一层区别",
+          headers: ["阶段", "Prefill", "Decode"],
+          rows: [
+            ["每步 token 数", "S 个 prompt token 并行", "通常 1 个新 token"],
+            ["主要瓶颈", "大矩阵乘，偏 compute-bound", "反复读权重与 KV，偏 memory-bound"],
+            ["核心指标", "TTFT：首 token 延迟", "TPOT / ITL：相邻 token 间隔"],
+            ["可优化点", "融合、分块 Prefill、算力并行", "批处理、KV 压缩、权重低比特、投机解码"],
+          ],
+        },
+        interview: {
+          question: "为什么 GQA 主要降低推理成本，而不是简单把模型参数变小？",
+          answer:
+            "GQA 不共享 Q 投影，也不直接删除 MLP；它让多个 Q head 共享一组 K/V head，因此每层需要投影和缓存的 K/V 张量变少。权重参数会略降，但最关键的收益是每 token 的 KV Cache 显存与 Decode 读取字节数按 H_q / H_kv 缩小，从而允许更高并发。",
+        },
+        pitfall:
+          "不要把 H_q 和 H_kv 混用：算 Attention 计算量常用 Q head，算 KV Cache 必须用 KV head。另一个误区是认为 Decode 只读新 token，实际上每层都要读取历史 KV。",
+        takeaway:
+          "先固定 Q/K/V 和 KV Cache 的形状，再谈优化；后面所有 PagedAttention、GQA、量化与 PD 分离都建立在这张形状图上。",
+        sourceIds: ["llm-notes", "infra-why", "vllm-docs"],
+      },
+      {
+        id: "gpu-execution",
+        index: "1.2",
+        title: "GPU 执行模型、访存与 Occupancy",
+        minutes: 22,
+        level: "核心",
+        summary:
+          "GPU 的吞吐不是来自单个线程更快，而是来自大量线程同时发出独立工作，用并行度隐藏 HBM 与指令延迟。CUDA 优化的主线因此是：让正确的工作落在正确的线程上，再让数据以硬件喜欢的方式流动。",
+        readings: [
+          {
+            heading: "Grid、Block、Warp 与 SM",
+            body:
+              "一次 kernel launch 创建 Grid，Grid 由 Block 组成，Block 内的线程以 32 个为一组形成 Warp。Block 被分配到 SM 上执行，同一 Block 的线程可共享 shared memory 并做块内同步；不同 Block 之间不应假设执行先后。Warp 是 SIMT 调度的基本单位，同一 Warp 的线程最好走相同控制流，否则条件分支会把路径串行化。",
+            bullets: [
+              "线程数不是越多越好：驻留 Warp 数受寄存器、shared memory、Block 大小与 SM 上限共同约束。",
+              "Warp divergence 的本质是有效 lane 减少；可通过重排数据、把条件提到更粗粒度或分成专用路径缓解。",
+              "Block 内同步只能保护 Block 内共享状态；跨 Block 归约通常要拆成两个 kernel 或使用原子操作。",
+            ],
+          },
+          {
+            heading: "内存层次决定算子能跑多快",
+            body:
+              "寄存器离计算单元最近、容量最小；shared memory 由 Block 显式管理；L1/L2 自动缓存；global memory 最终落到 HBM，容量大但延迟高、带宽有限。Global memory 访问由 Warp 合并成尽量少的 32B sector / 128B 事务，连续线程访问连续地址通常最高效。Shared memory 分成 32 个 bank，同一 Warp 访问同一 bank 的不同地址会产生冲突，而访问同一地址可以广播。",
+            bullets: [
+              "Occupancy 是活跃 Warp 占理论上限的比例，用来隐藏延迟，不是越高越好；更高 Occupancy 可能伴随寄存器 spill。",
+              "Memory-bound kernel 优先看事务数、有效带宽、访存模式；compute-bound kernel 更看 FLOP 利用率、指令组合与 Tensor Core。",
+              "判断 kernel 不能只看理论 FLOPs；Nsight Compute 的 achieved occupancy、stall reasons、sector 数和内存吞吐才是证据。",
+            ],
+          },
+        ],
+        table: {
+          title: "CUDA 内存层次速查",
+          headers: ["层级", "作用域 / 特点", "面试关注点"],
+          rows: [
+            ["Register", "线程私有，速度最快；数量限制 Occupancy", "寄存器压力、spill、thread coarsening"],
+            ["Shared Memory", "Block 内共享，软件管理；32 banks", "tile 复用、bank conflict、同步"],
+            ["L1 / L2 Cache", "硬件缓存，跨 warp / SM 复用", "局部性、Cache 命中率、容量"],
+            ["Global / HBM", "全 GPU 可见，容量大、延迟高", "合并访存、sector 数、有效带宽"],
+          ],
+        },
+        interview: {
+          question: "同一个 kernel 的 Occupancy 从 35% 提到 70%，为什么性能可能下降？",
+          answer:
+            "寄存器或 shared memory 配额的改变可能让编译器减少每线程寄存器，产生更多 spill，或降低单线程指令级并行与 tile 大小。更高 Occupancy 只提供更多隐藏延迟的机会，不保证每个 Warp 做同样多有效工作；最终要看指令数、访存事务、stall 与端到端吞吐。",
+        },
+        pitfall:
+          "不要把 Block 当硬件调度最小单位，也不要把 shared memory 冲突与 global memory 未合并混成一件事。前者是 bank，后者是 memory transaction。",
+        takeaway:
+          "写 CUDA 时先保证正确性和合并访存，再用 shared/register tile 提高复用，最后才用 profiler 调整 Occupancy。",
+        sourceIds: ["cuda-guide", "leetcuda", "aiinfraguide"],
+      },
+      {
+        id: "roofline",
+        index: "1.3",
+        title: "Roofline、算术强度与 GEMM 优化",
+        minutes: 20,
+        level: "高频",
+        summary:
+          "Roofline 把“为什么慢”变成一个可计算问题：每搬 1 字节做多少 FLOPs，决定你碰到的是带宽屋顶还是算力屋顶。大多数 LLM 推理优化，本质上是在提高有效算术强度或换一个更低的屋顶。",
+        readings: [
+          {
+            heading: "屋脊点：计算受限与带宽受限的分界",
+            body:
+              "算术强度 I = FLOPs / Bytes，单位是 FLOPs/Byte。硬件屋顶由两部分组成：斜线是峰值内存带宽 × I，水平线是峰值算力。两线交点叫 ridge point：I_ridge = Peak FLOPS / Peak BW。I 小于 ridge point 时，即使算力全空也快不了；I 大于它时，多搬数据也换不来吞吐。",
+            bullets: [
+              "以 312 TFLOPS FP16、2 TB/s 带宽粗算，ridge point ≈ 156 FLOPs/Byte；实际 kernel 还受缓存、指令与占用率影响。",
+              "向量加法的 I 接近 1 FLOP/Byte，几乎没有复用，是典型 memory-bound。",
+              "GEMM 有大 tile 后可把每个读入元素复用 b×b 次，算术强度随 tile 增大而上升；上限受寄存器与 shared memory 约束。",
+            ],
+          },
+          {
+            heading: "GEMM 与算子融合如何改变屋顶",
+            body:
+              "朴素 GEMM 每个输出都从 global memory 读 A/B；分块后先将 A/B tile 搬到 shared memory，再在线程寄存器中形成 register tile。这样可同时提高 data reuse 与 ILP。进一步提高时可使用双缓冲让搬运与计算重叠、向量化 load/store、减少 bank conflict，最后把矩阵乘累加映射到 Tensor Core / WGMMA。",
+            bullets: [
+              "Fusion 的价值是减少中间结果写回 HBM，例如 LayerNorm + Residual + Activation 可少一次甚至多次张量往返。",
+              "融合不是免费：更多中间状态意味着寄存器压力上升，Occupancy 下降，甚至触发 spill。",
+              "性能归因先看 roofline 位置，再决定减访存、提复用还是换计算单元；不要一上来盲调 block size。",
+            ],
+          },
+        ],
+        formula: {
+          label: "Roofline 两行公式",
+          expression:
+            "I = FLOPs / Bytes　；　I_ridge = Peak FLOPS / Peak BW",
+          note:
+            "若 I < I_ridge，性能上界 ≈ BW × I；若 I > I_ridge，性能上界 ≈ Peak FLOPS。",
+        },
+        interview: {
+          question: "一个 4K×4K FP16 GEMM，为什么可能跑满算力，而 batch=1 的 7B Decode 跑不满？",
+          answer:
+            "GEMM 的输出元素共享输入行/列，tile 后可达到很高的算术强度，容易进入 compute-bound。Decode 每步每个权重基本只参与一次乘加，I 约为 2 FLOPs/Byte，远低于 GPU 的 ridge point，所以被 HBM 带宽限制。",
+        },
+        pitfall:
+          "只报 FLOPs 总量或只报“用了 Tensor Core”。真正的判断必须同时知道读写字节数、有效峰值和 profiler 里的 memory/compute throughput。",
+        takeaway:
+          "Roofline 不是绘图题，而是优化决策树：先分类瓶颈，再选择复用、融合、量化、并行或换算法。",
+        sourceIds: ["cuda-guide", "leetcuda", "infra-why"],
+      },
+      {
+        id: "memory-ledger",
+        index: "1.4",
+        title: "训练显存四本账与显存优化",
+        minutes: 24,
+        level: "高频",
+        summary:
+          "训练显存 = 静态状态 + 激活 + 临时 buffer + 碎片。把“参数量 × 精度”当全部答案，通常在面试第一轮就会被追问穿；必须按参数、梯度、优化器状态和激活分别建账。",
+        readings: [
+          {
+            heading: "静态状态：参数量之外的 16–20 字节",
+            body:
+              "以混合精度 Adam 粗估，每个参数至少涉及：FP16/BF16 参数 2B、梯度 2B、FP32 master weight 4B、一阶动量 4B、二阶动量 4B，合计约 16B/参数；不同框架实现可能再带 FP32 梯度副本、workspace 或对齐开销，工程上常按 16–20B 估。70B 参数仅静态状态就约 1.12–1.4TB，远大于 FP16 推理权重 140GB。",
+            bullets: [
+              "SGD without momentum 的状态轻很多，但大模型预训练主流是 Adam/AdamW，面试默认按 Adam 说明假设。",
+              "LoRA/QLoRA 冻结主干，只存少量 adapter 参数与其状态；Optimizer 状态显著减少，但前向/反向的计算激活仍存在。",
+              "ZeRO-1/2/3 分别切优化器状态、梯度和参数；它们减少的是不同静态账本。",
+            ],
+          },
+          {
+            heading: "激活与临时 buffer：为什么和序列长度强相关",
+            body:
+              "每层保存的 Q/K/V、Attention 输出、MLP 中间值、softmax 统计量与残差，大致随 B × S × H × L 增长；若实现显式保存 S×S Attention 矩阵，还会出现 B × H × S² 项。FlashAttention 避免实例化 N×N 中间矩阵，因此长序列激活显著下降。Activation checkpointing 只保留少量边界，在反向时重算段内前向，用额外计算换激活显存。",
+            bullets: [
+              "梯度检查点不减少权重、梯度或优化器状态，重算的是激活。",
+              "张量并行会切每层激活宽度，流水线并行通常保留多个 micro-batch 的在飞激活；二者峰值模型不同。",
+              "CUDA allocator 缓存、分布式通信 bucket、编译器 workspace 与碎片会让实测高于纸面值。",
+            ],
+          },
+        ],
+        formula: {
+          label: "训练显存的第一版估算",
+          expression:
+            "M_train ≈ N × C_state + M_activation(B,S,L,H) + M_temp",
+          note:
+            "混合精度 Adam 的 C_state 常取 16–20B/param；先说明实现，再给数量级，不把经验常数说成绝对常数。",
+        },
+        table: {
+          title: "不同方案的账本差异",
+          headers: ["方案", "主要减少什么", "代价 / 边界"],
+          rows: [
+            ["Activation Checkpointing", "激活显存", "反向重算前向，步时间上升"],
+            ["ZeRO-1 / 2 / 3", "优化器状态 / 梯度 / 参数", "AllGather、ReduceScatter 与实现复杂度逐级上升"],
+            ["Offload", "GPU 上的状态或参数", "PCIe / NVMe 搬运，是否更快取决于重叠"],
+            ["LoRA / QLoRA", "可训练参数与优化器状态", "冻结主干激活仍在，量化需评测质量"],
+          ],
+        },
+        interview: {
+          question: "7B 模型 FP16 推理约 14GB，为什么全量混合精度 Adam 训练不能只准备 28GB？",
+          answer:
+            "14GB 只是 2B/参数的推理权重，28GB 也只是再加上一份 FP16 梯度。Adam 还含 FP32 master weight 和两份动量，静态状态通常到 112–140GB；训练还要保存激活、通信 bucket、workspace 与碎片。因此必须叠加 ZeRO/FSDP、checkpointing、并行或 offload。",
+        },
+        pitfall:
+          "不要把“梯度检查点”说成减少参数量，也不要把 LoRA 的优化器节省等同于训练激活完全消失。",
+        takeaway:
+          "面试时先给假设：精度、优化器、并行度、batch 与序列长度；再分本账估算，最后才说优化手段。",
+        sourceIds: ["zero-paper", "deepspeed-docs", "fsdp-docs", "llm-notes"],
+      },
+      {
+        id: "kv-flash-decode",
+        index: "1.5",
+        title: "KV Cache、FlashAttention 与 Decode 下界",
+        minutes: 25,
+        level: "高频",
+        summary:
+          "把这一章的三个公式连起来，你就能解释现代推理系统 80% 的设计：KV Cache 决定并发上限，FlashAttention 降低 Attention 的 HBM 往返，权重字节除以带宽决定单请求 Decode 的理论下界。",
+        readings: [
+          {
+            heading: "KV Cache 是并发服务的硬预算",
+            body:
+              "每个 token、每层、每个 KV head 都要保存一份 K 和一份 V，所以 M_KV = 2 × B × S × L × H_kv × d_head × bytes。它与参数量无关，只由模型结构、并发 B、上下文长度 S 和精度共同决定。比如 70B、L=80、H_kv=8、d_head=128、FP16 时，每 token 的 KV 是 2×80×8×128×2 = 327,680B ≈ 320KB；32K 上下文的一份序列就要约 10GB。",
+            bullets: [
+              "GQA/MQA 减少 H_kv；MLA 缓存低维潜向量并在计算时投影；KV 量化和 PagedAttention 分别减少字节数与碎片。",
+              "Prefix Cache 复用已计算前缀的 KV；共享前缀越长、请求越重复，收益越明显。",
+              "最大并发不是“权重剩下多少显存除以平均长度”这么简单，还需给输出增长、workspace 和安全水位留余量。",
+            ],
+          },
+          {
+            heading: "FlashAttention 是 IO-Aware，不是近似算法",
+            body:
+              "标准 Attention 会把 S×S 分数矩阵写回 HBM，再读回做 softmax、再读写 V 的乘积。FlashAttention 把 Q/K/V 切成 tile，搬进片上 SRAM；用 online softmax 维护每行的当前最大值 m、归一化因子 l 和输出累加 O，边扫描 K/V tile 边更新最终结果。它仍计算精确 Attention，数学复杂度仍是 O(S²d)，但把 HBM 中间量从 O(S²) 降为 O(Sd)。",
+            bullets: [
+              "FlashAttention 的收益在长序列、小 batch 与 Attention 占比较高的模型中更明显。",
+              "FA-2 继续改善 tile 工作划分、并行度、warp 分工与 non-matmul FLOPs 占比。",
+              "Decode 时单个 query 对长 KV 的读取仍受 KV Cache 字节数与带宽限制；FlashAttention 不能凭空消除历史 KV 读取。",
+            ],
+          },
+          {
+            heading: "7B Decode 的理论下界怎么算",
+            body:
+              "每个权重在单步 Decode 中约做一次乘加，计算约 2N FLOPs，却要从 HBM 读 N × bytes。因此算术强度约 2 FLOPs/Byte，远低于现代 GPU 的 ridge point。时间下界近似是权重字节数除以有效 HBM 带宽：7B × FP16 = 14GB，在 2TB/s 下约 7ms/token，即约 143 token/s 的乐观上限。",
+            bullets: [
+              "真实延迟还要加 KV 读取、kernel launch、通信、MoE 路由与带宽利用率损失。",
+              "Batch 增大时多个请求共享权重读取，吞吐可快速增加；进入 compute-bound 后继续加 batch 的收益趋缓而 TPOT 上升。",
+              "INT4 若能把权重字节降到约 3.5GB，且 kernel 原生高效消费低比特，理论 Decode 下界也会约降到四分之一。",
+            ],
+          },
+        ],
+        formula: {
+          label: "两条面试必写公式",
+          expression:
+            "M_KV = 2 × B × S × L × H_kv × d_head × bytes　；　t_decode ≥ N × bytes / BW",
+          note:
+            "第一条估容量，第二条估单步速度。两条公式分别回答“能放多少并发”和“单 token 为什么难快”。",
+        },
+        table: {
+          title: "三类技术省的其实是不同资源",
+          headers: ["技术", "主要节省", "不能解决的问题"],
+          rows: [
+            ["GQA / MLA", "KV head 数或 KV 表示维度", "Attention 仍要访问所有历史位置"],
+            ["FlashAttention", "Attention 中间矩阵的 HBM IO", "权重读取和 Decode 历史 KV 读取"],
+            ["权重量化", "权重显存与 Decode 读取字节", "激活离群值、量化误差与 kernel 支持"],
+          ],
+        },
+        interview: {
+          question: "有 80GB 卡、7B FP16 权重 14GB，序列平均 4K，能否直接算出能放多少并发？",
+          answer:
+            "只能先做上界估算：可用显存≈总显存−权重−workspace−安全水位；每条序列 KV=2×S×L×H_kv×d_head×bytes。实际还要考虑最大输入/输出长度、PagedAttention 最后一块碎片、Prefix 命中、预分配策略与调度水位。面试中把假设列出来，比硬报一个并发数更重要。",
+        },
+        pitfall:
+          "不要把 Decode 的时间按 FP16 峰值算力相除；也不要说 FlashAttention 把复杂度降到 O(N) 或“近似注意力”。",
+        takeaway:
+          "能写 KV 公式、能从算术强度推出 Decode 下界、能说明 FlashAttention 减少的是 HBM IO，第一周的地基就真正立住了。",
+        sourceIds: ["paged-attention", "flashattention", "flashattention-2", "vllm-docs"],
+      },
+    ],
+  },
+  {
+    id: "week-2",
+    week: "W02",
+    title: "训练：把模型切开",
+    subtitle: "DDP → ZeRO / FSDP → TP / PP / EP → NCCL",
+    theme: "分布式训练",
+    outcome:
+      "能为 70B 级模型说明每种并行的切分对象、显存收益与通信位置，并沿着 rank、collective、GPU、网络、慢节点的顺序排查训练故障。",
+    chapters: [
+      {
+        id: "ddp-collectives",
+        index: "2.1",
+        title: "DDP、梯度桶与集合通信",
+        minutes: 20,
+        level: "基础",
+        summary:
+          "DDP 是最容易理解的数据并行：每张卡拥有完整模型与完整状态，只负责不同数据分片；反向传播时把各卡梯度求平均。真正需要讲清楚的是通信何时发生、通信量多大，以及怎样与计算重叠。",
+        readings: [
+          {
+            heading: "从局部梯度到全局更新",
+            body:
+              "设数据并行度为 D，effective batch ≈ 每卡 local batch × D × gradient accumulation steps。每张卡独立完成前向和反向，得到局部梯度；DDP 的反向 hook 在梯度就绪后按 bucket 做 AllReduce（通常是求和后除以 D），保证各卡更新前看到同一全局梯度。Bucket 按逆序参数顺序聚合，越早完成反传的层越早启动通信。",
+            bullets: [
+              "Gradient accumulation 用多次前向/反向累积梯度，只做一次参数更新；它扩 batch 但不减少每步激活峰值。",
+              "find_unused_parameters 会改变图遍历与 bucket 就绪判断，带来开销，只在确实存在未参与 loss 的参数时开启。",
+              "大 batch 常配合 linear/sqrt scaling 与 warmup，但稳定性还依赖优化器和数据；不存在对所有模型通用的学习率公式。",
+            ],
+          },
+          {
+            heading: "Ring AllReduce 的通信量",
+            body:
+              "N 个 rank 组成环，算法拆成 ReduceScatter 与 AllGather 两个阶段。每个阶段各 rank 收发约 (N−1)/N × S 字节，因此整个 AllReduce 每 rank 约 2(N−1)/N × S。数据越大越接近 2S，小消息则更容易受 α×步数与启动延迟支配。",
+            bullets: [
+              "通信时间粗模 T ≈ α × steps + β × bytes；α 是延迟项，β 是单字节传输时间。",
+              "NVLink、PCIe、InfiniBand 的带宽和跨机跳数差一个数量级，所以“有多少卡”不够，必须知道拓扑。",
+              "通信与计算能否重叠取决于 bucket 大小、反向顺序、流优先级和后端调度。",
+            ],
+          },
+        ],
+        formula: {
+          label: "单卡 AllReduce 收发量",
+          expression:
+            "V_rank(AllReduce) ≈ 2 × (N − 1) / N × S",
+          note:
+            "S 是待归约张量字节数；N 越大越接近每卡 2S，但总通信随参与 rank 数增加。",
+        },
+        interview: {
+          question: "为什么 DDP 的通信通常能和反向传播重叠，但同步点仍然会拖慢训练？",
+          answer:
+            "反向传播按层产生梯度，DDP 把参数分桶，bucket 一就绪就启动 AllReduce，因此大量通信可以与其他层的反传重叠。但最后一个 bucket 必须完成归约，优化器才能更新；慢网卡、straggler 或大 bucket 会把尾部通信暴露在关键路径上。",
+        },
+        pitfall:
+          "不要把 gradient accumulation 当作显存优化；它不减少单次 micro-batch 的激活显存，只是减少优化器更新频率。",
+        takeaway:
+          "DDP 的三件事：每卡全量状态、数据切分、梯度 AllReduce；通信量用 Ring 公式，性能看 bucket 与拓扑。",
+        sourceIds: ["nccl-docs", "fsdp-docs", "infra-305"],
+      },
+      {
+        id: "zero-fsdp",
+        index: "2.2",
+        title: "ZeRO-1/2/3 与 FSDP 的状态切分",
+        minutes: 22,
+        level: "高频",
+        summary:
+          "ZeRO/FSDP 没有改变数据并行的数学结果，它们只是把原本每卡重复保存的训练状态切开。每升级一个阶段，就多切一份状态，也多引入一种动态收集通信。",
+        readings: [
+          {
+            heading: "三个 ZeRO 阶段到底切什么",
+            body:
+              "ZeRO-1 把优化器状态切成 D 份，每卡只更新自己负责的那一份，因此静态显存首先大幅下降；ZeRO-2 再把梯度切成 D 份；ZeRO-3 连参数也切，只在前向/反向需要某一层时 AllGather 出完整参数，用完立即释放。ZeRO-3 把单参数静态显存近似从 16B 降到 16B/D（不计通信 bucket 与临时参数），但通信最频繁。",
+            bullets: [
+              "ZeRO-1 需要对更新后的参数做 AllGather；ZeRO-2 在前向仍需完整参数，但梯度用 ReduceScatter。",
+              "ZeRO-3 每层动态 AllGather 参数，反向按需再收集，梯度通过 ReduceScatter 分片保存。",
+              "FSDP 是 PyTorch 原生实现，FULL_SHARD 对应全切参数思路，SHARD_GRAD_OP 相当于切梯度/优化器但前向保留完整参数，近似 ZeRO-2 取舍。",
+            ],
+          },
+          {
+            heading: "显存、通信与实现的三角取舍",
+            body:
+              "切得越彻底，单卡显存越低，但 AllGather/ReduceScatter 越频繁，对网络和 overlap 越敏感。FSDP 用 wrap policy 把模型按 Transformer block 等单元包装，并通过预取下一层参数、限制并发 all-gather 把通信与计算重叠。Offload 可把优化器状态或参数放到 CPU/NVMe，但 PCIe/NVMe 搬运率不足时，节省显存会以吞吐下降为代价。",
+            bullets: [
+              "模型刚好能在单卡完整训练时，DDP 的通信最少、实现最简单。",
+              "单卡装不下静态状态时，先 ZeRO-1/2；参数本身也放不下再 ZeRO-3/FSDP。",
+              "切分后每卡只拥有自己的 optimizer shard，保存 checkpoint 也必须是 sharded 格式或合并/重分片。",
+            ],
+          },
+        ],
+        table: {
+          title: "ZeRO / FSDP 对照",
+          headers: ["阶段", "每卡不重复保存", "核心通信 / 典型取舍"],
+          rows: [
+            ["DDP", "不切任何训练状态", "梯度 AllReduce；最简单、显存最高"],
+            ["ZeRO-1", "优化器状态", "参数 AllGather；显存收益大、通信较温和"],
+            ["ZeRO-2 / SHARD_GRAD_OP", "优化器状态 + 梯度", "ReduceScatter + AllGather；适合参数可放下"],
+            ["ZeRO-3 / FSDP FULL_SHARD", "优化器状态 + 梯度 + 参数", "逐层 AllGather / ReduceScatter；最省显存、最依赖 overlap"],
+          ],
+        },
+        interview: {
+          question: "ZeRO-3 和 Tensor Parallel 都把参数切开，为什么不能互相替代？",
+          answer:
+            "ZeRO-3 切的是数据并行副本中的参数，每个 rank 仍会在计算某层时临时拿到完整权重，通信以按层 AllGather / ReduceScatter 为主，模型计算逻辑基本不变。TP 是把单层矩阵按列/行或 attention head 永久切到多卡，各卡协同计算同一层的不同分片，通信发生在层内且极频繁，更依赖 NVLink。",
+        },
+        pitfall:
+          "不要把“切了参数”理解为每卡完全不传参数；ZeRO-3/FSDP 的核心正是按层动态收集与释放。",
+        takeaway:
+          "回答顺序是“切哪份状态 → 省多少 → 引入什么通信 → 何时比 TP 更合适”，而不是只背三个阶段名字。",
+        sourceIds: ["zero-paper", "deepspeed-docs", "fsdp-docs"],
+      },
+      {
+        id: "tensor-parallel",
+        index: "2.3",
+        title: "Tensor Parallel：把一层矩阵拆到多卡",
+        minutes: 24,
+        level: "高频",
+        summary:
+          "TP 把同一层内部的矩阵乘法拆开，让多卡共同完成一次前向。它的通信频繁但每次通信量大，因此最常部署在 NVLink 域内，并与 PP、DP 组成 3D 并行。",
+        readings: [
+          {
+            heading: "Column Parallel + Row Parallel",
+            body:
+              "以 MLP 的 Y = XW₁ 再经过激活后乘 W₂ 为例：先把 W₁ 按输出维切列，每卡只计算一部分隐藏维，因此激活前的第一层不需要通信；随后把 W₂ 按输入维切行，每卡得到输出的一部分和，最后用 AllReduce 求和得到完整 Y。Attention 类似地按 head 维切 Q/K/V 和输出投影，每卡负责若干完整 head，避免在 QKᵀ 中间通信。",
+            bullets: [
+              "TP 的切分自由度受 hidden size、head 数、KV head 数和 MLP 中间维度整除关系约束。",
+              "GQA 的 KV head 少，大 TP 时若按 KV head 切很快到达上限，可能需要复制 KV 或采用组合切分。",
+              "Sequence Parallel 可在 LayerNorm/dropout 等非矩阵乘区按序列维切，减少这些区域的激活重复。",
+            ],
+          },
+          {
+            heading: "为什么 TP 优先留在机内",
+            body:
+              "每层至少有两次 AllReduce 或等价通信，频率远高于 PP。若把 TP 跨机，NCCL 集合通信会被 IB 延迟、跨交换机跳数与拥塞左右，扩展效率很快下降。因此常见拓扑是：TP 放在单机 8 卡的 NVLink 域内，DP 跨机扩副本，PP 按层切模型并跨机传激活，EP 视 MoE 规模跨节点 All-to-All。",
+            bullets: [
+              "TP 减少单层参数与计算延迟，适合“模型一层都放不下”或需要把单请求延迟压低。",
+              "TP 不减少总计算 FLOPs；切分只改变每卡计算，通信与同步会带来额外开销。",
+              "推理中 TP 还影响 KV heads 的分布，需同时检查权重显存、KV 容量和输出通信。",
+            ],
+          },
+        ],
+        formula: {
+          label: "3D 并行的典型记号",
+          expression:
+            "World Size = D_data × T_tensor × P_pipeline　（+ E_expert）",
+          note:
+            "实际还会叠加 sequence/context parallel 与不同复制组；关键是说明每维切什么、通信落在哪条网络。",
+        },
+        table: {
+          title: "DP / TP / PP / EP 切分对象对比",
+          headers: ["并行方式", "切分对象", "主要通信 / 放置"],
+          rows: [
+            ["DP / ZeRO", "数据与训练状态副本", "AllReduce / AllGather / ReduceScatter，可跨机"],
+            ["Tensor Parallel", "单层权重矩阵或 head", "层内 AllReduce / AllGather，优先 NVLink"],
+            ["Pipeline Parallel", "连续层段 stage", "stage 边界点对点激活，可跨机"],
+            ["Expert Parallel", "不同 MoE experts", "token All-to-All，跨机需看横向网络"],
+          ],
+        },
+        interview: {
+          question: "MLP 中 Column Parallel 后接 Row Parallel，为什么只需要最后做一次 AllReduce？",
+          answer:
+            "第一层按输出列切，每卡独立产出自己那段中间激活；逐元素激活函数可在各分片上直接计算。第二层按输入行切，每卡乘到自己对应的权重分片，得到的是完整输出的一部分和。因为线性变换对加法可分配，把所有分片的部分和 AllReduce 相加就得到最终输出。",
+        },
+        pitfall:
+          "不要画成“每卡一部分层”；那是 PP。TP 是每卡都参与每一层的一部分张量计算。",
+        takeaway:
+          "TP 的关键词是层内切分、频繁大消息通信、NVLink 优先；回答时把切法、输出形状与通信点画出来。",
+        sourceIds: ["megatron-paper", "llm-notes", "aiinfraguide"],
+      },
+      {
+        id: "pipeline-parallel",
+        index: "2.4",
+        title: "Pipeline Parallel 与气泡计算",
+        minutes: 21,
+        level: "进阶",
+        summary:
+          "PP 按层把模型切成 stage，让不同 stage 处理同一批数据的不同 micro-batch。它把跨层容量压力分散到多卡，但流水线填充与排空阶段会出现 GPU 空闲，这就是 bubble。",
+        readings: [
+          {
+            heading: "气泡从哪里来",
+            body:
+              "设 stage 数为 p、micro-batch 数为 m。GPipe 先连续做所有 micro-batch 的前向，等整条流水线填满后统一下发反向。理想化情况下，流水线稳定阶段有 p 个在飞 micro-batch，总步数近似 m+p−1，空闲步近似 p−1，因此 bubble ratio ≈ (p−1)/(m+p−1)。m 越大，气泡比例越小，但每个 micro-batch 的工作量变小，单卡计算效率可能下降。",
+            bullets: [
+              "例如 p=8、m=16 时，理想 bubble ≈ 7/23 ≈ 30.4%；这说明只加 PP 会有显著吞吐损耗。",
+              "Stage 计算量不均衡会让更严重的气泡集中在最慢 stage；embedding、loss、MoE 层尤其容易失衡。",
+              "每张卡在飞激活数随 micro-batch 增加，PP 省参数显存但可能增加激活显存。",
+            ],
+          },
+          {
+            heading: "1F1B 与 interleaved PP",
+            body:
+              "GPipe 的同步策略简单但峰值激活高。1F1B 在热身阶段后，每完成一次前向就尽快安排一个反向，使同时在飞的 micro-batch 数受控，降低激活峰值；它主要改善显存与调度，并不会凭空消除理想的 p−1 空闲步。Interleaved pipeline 给每张卡分配多个不连续 stage，每个 stage 片段更短，虚拟流水线填充/排空成本下降，气泡更小，但点对点通信次数增加。",
+            bullets: [
+              "1F1B 的关键约束是 warmup micro-batch 数；稳定态保持前后向交错。",
+              "Interleaved PP 常用虚拟 stage 数 v 描述，气泡上界会随 v 改善，但通信与调度更复杂。",
+              "工程上要同时看 stage 内存、计算均衡、P2P overlap 与在飞激活预算。",
+            ],
+          },
+        ],
+        formula: {
+          label: "理想气泡比例",
+          expression: "bubble_ratio ≈ (p − 1) / (m + p − 1)",
+          note:
+            "p 为流水线 stage 数，m 为 micro-batch 数；仅用于建立数量级，真实值受 stage 均衡与调度影响。",
+        },
+        interview: {
+          question: "PP 的 micro-batch 越多气泡越小，为什么工程上不把 m 开到非常大？",
+          answer:
+            "每个 micro-batch 的矩阵行数变小，会降低 GEMM 与 GPU 利用率；更多 micro-batch 还增加调度、P2P 消息和在飞激活管理的复杂度。若显存允许，需要找“气泡下降”和“单 micro-batch 计算效率下降”的平衡点。",
+        },
+        pitfall:
+          "不要把 1F1B 说成“完全消除气泡”，它首先解决 GPipe 同时在飞激活过多的问题；气泡仍受 p 与 m 影响。",
+        takeaway:
+          "PP 的回答要有三层：按什么切、气泡公式怎么来、GPipe / 1F1B / interleaved 各自改了什么。",
+        sourceIds: ["gpipe-paper", "infra-305", "llm-notes"],
+      },
+      {
+        id: "moe-nccl",
+        index: "2.5",
+        title: "MoE Expert Parallel、All-to-All 与 NCCL 排障",
+        minutes: 25,
+        level: "高频",
+        summary:
+          "MoE 用稀疏激活换取更大模型容量，但把计算问题变成了路由与通信问题：token 被送往不同专家，结果再汇总回来；而所有分布式并行最终都要面对同一件事，训练卡住时如何逐层定位。",
+        readings: [
+          {
+            heading: "Expert Parallel 的数据流",
+            body:
+              "Router 对每个 token 计算各专家分数，选 top-k 专家并加权。EP 把不同专家放在不同卡：dispatch 阶段把 token 按目标专家发到对应 rank，专家完成 FFN 后，combine 阶段把结果送回原 token 所在 rank。两次 token 重排本质上是 All-to-All，通信量取决于 token 数、hidden size、top-k、精度、容量因子与负载是否均衡。",
+            bullets: [
+              "热门专家会造成长尾与显存热点；训练常用 auxiliary load-balancing loss、router z-loss 或 DeepSeek-V3 式动态偏置。",
+              "容量因子决定每专家最多接多少 token；太低会 drop token 影响质量，太高会浪费计算与显存。",
+              "总参数很大但每 token 激活参数少，不代表显存省：所有专家权重仍需被集群装下。",
+            ],
+          },
+          {
+            heading: "NCCL Hang 的排障顺序",
+            body:
+              "先确认故障范围：全部 rank、单节点还是少数 rank。然后收集各 rank 最后进入/完成的 collective、Python/C++ 堆栈、NCCL_DEBUG=INFO、GPU Xid、dmesg、IB/RoCE 与网卡状态。优先排查“某个 rank 提前抛异常或退出，导致其他 rank 永久等待”，再查 collective 顺序、shape、dtype 是否一致，随后查节点掉线、网卡选择和慢节点。",
+            bullets: [
+              "任何 rank 的本地错误都可能表现为其他 rank 的 NCCL timeout；必须看全量 rank 日志。",
+              "用最小复现和单机/多机分段排除拓扑问题，不要只不断调大 timeout。",
+              "慢节点（straggler）会让所有 rank 等它，结合 step time、通信耗时与 GPU 时钟、温度、功耗定位。",
+            ],
+          },
+        ],
+        table: {
+          title: "NCCL Hang 从近到远的检查清单",
+          headers: ["层级", "检查什么", "典型证据"],
+          rows: [
+            ["业务与 collective", "所有 rank 是否走同一调用顺序 / shape", "某个 rank 提前退出、分支条件不一致"],
+            ["进程与 GPU", "rank 数、GPU 可见性、Xid、ECC、驱动", "nvidia-smi、dmesg、训练进程退出"],
+            ["通信库", "NCCL_DEBUG、backend、网卡、rendezvous", "bootstrap timeout、IB/RoCE 初始化失败"],
+            ["网络与性能", "链路、丢包、PFC/ECN、跨机拓扑、straggler", "单节点异常慢、其余 rank 等同一 rank"],
+          ],
+        },
+        interview: {
+          question: "loss 开始下降后，只有某一张卡报 NCCL timeout，为什么不能直接认定是网络坏了？",
+          answer:
+            "NCCL timeout 是等待症状，不一定是根因。可能是另一 rank 先出现 OOM、非法输入、collective 计数不一致或进程退出，导致这个 rank 在 barrier 上一直等；也可能是单卡 Xid、慢节点或链路抖动。必须先看所有 rank 的最早异常时间线，再看网络。",
+        },
+        pitfall:
+          "不要把所有分布式问题都归因给 NCCL。NCCL 往往只是最后暴露症状的等待层，根因可能在数据、进程、GPU 或业务分支。",
+        takeaway:
+          "MoE 题答“路由 → dispatch/combine → All-to-All → 均衡与容量”；排障题答“范围 → 最早异常 → collective → 硬件网络 → 慢节点”。",
+        sourceIds: ["deepseek-v3", "nccl-docs", "infra-305", "llm-notes"],
+      },
+    ],
+  },
+  {
+    id: "week-3",
+    week: "W03",
+    title: "推理：让 GPU 不闲",
+    subtitle: "KV Cache → vLLM → 量化 → 投机解码 → PD 分离",
+    theme: "推理系统",
+    outcome:
+      "能解释 vLLM 调度器的核心状态与瓶颈，比较量化、缓存复用、投机解码、PD 分离的收益与代价，并把吞吐目标换算成显存、并发、副本数与 SLO。",
+    chapters: [
+      {
+        id: "paged-attention",
+        index: "3.1",
+        title: "PagedAttention 与 vLLM 的显存管理",
+        minutes: 24,
+        level: "高频",
+        summary:
+          "vLLM 的第一性突破不是“Attention 公式更快”，而是像操作系统管理虚拟内存一样管理 KV Cache：把序列切成逻辑块，再映射到不连续的物理块，从而让更多请求同时驻留 GPU。",
+        readings: [
+          {
+            heading: "连续预分配为什么浪费",
+            body:
+              "传统实现往往按最大输出长度为每条请求预留一段连续 KV 空间。真实生成长度未知，造成两类碎片：内部碎片是预留了但没用到；外部碎片是显存空闲总量足够，却拼不出足够长的连续区间。长度分布越分散、并发越高，浪费越严重，调度器只能降低并发或少开 batch。",
+            bullets: [
+              "PagedAttention 将 KV Cache 按固定 token 数切成 block，默认常见 16 token/block。",
+              "每个序列保存 block table，把逻辑块号映射到物理块号；物理块不需要连续。",
+              "显存池按 block 分配，序列增长时只需再拿一个物理块；请求完成后整块立即回收给其他序列。",
+            ],
+          },
+          {
+            heading: "从 Block Table 到共享前缀",
+            body:
+              "Attention kernel 在计算时读取 block table，按逻辑顺序 gather 各物理块的 K/V。因为一个 block 可以记录引用计数被多个序列共享，相同前缀无需复制多份；当一条序列要写入共享块时，再执行 copy-on-write 分配私有块。Prefix Cache 则把这种块级共享扩展为可跨请求检索的缓存索引。",
+            bullets: [
+              "分页降低外部碎片，但每条序列最后一块仍可能有内部碎片；benchmark 要看平均 waste rate。",
+              "非连续访存与页表/索引维护增加 kernel 复杂度，PagedAttention 的实现需要针对 GPU 合并访问专门设计。",
+              "KV 不足时调度器可抢占序列：释放其块，稍后从已生成 token 重算或换出；代价是额外 Prefill。",
+            ],
+          },
+        ],
+        table: {
+          title: "连续预留与分页 KV 管理对比",
+          headers: ["维度", "连续预分配", "PagedAttention"],
+          rows: [
+            ["空间形态", "每个序列一段连续最大长度", "逻辑块 → 不连续物理块"],
+            ["碎片", "内部 + 外部碎片明显", "外部碎片基本消除，最后块仍有内部碎片"],
+            ["共享复用", "较难跨请求共享", "引用计数、copy-on-write、前缀共享"],
+            ["代价", "管理简单、访存连续", "页表维护与 gather kernel 更复杂"],
+          ],
+        },
+        interview: {
+          question: "PagedAttention 为什么能提升吞吐？它直接让单个 Attention 计算变快了吗？",
+          answer:
+            "它首先提高显存利用率，使同一时刻能容纳更多活跃序列，进而让 continuous batching 的 batch 更大、共享权重读取更充分，所以端到端吞吐上升。单个 Attention 的数学量没有减少；分页还引入查表与非连续访存，单算子未必更快。",
+        },
+        pitfall:
+          "不要说分页完全消灭碎片，也不要把 PagedAttention 与 Prefix Cache 当成同一层：前者是显存块管理机制，后者是跨请求复用前缀的缓存策略。",
+        takeaway:
+          "画图时一定画出 sequence → block table → physical KV blocks → Attention kernel 的完整链路。",
+        sourceIds: ["paged-attention", "vllm-docs", "llm-notes"],
+      },
+      {
+        id: "continuous-batching",
+        index: "3.2",
+        title: "Continuous Batching、Chunked Prefill 与 SLO",
+        minutes: 23,
+        level: "高频",
+        summary:
+          "LLM 服务不能按“整批请求同进同出”调度，因为每条序列的输出长度事先未知。Continuous batching 在每一次 Decode iteration 重新组批，Chunked Prefill 再把超长 Prefill 切片，核心目标是在 TTFT、TPOT 与 goodput 之间做实时权衡。",
+        readings: [
+          {
+            heading: "Iteration-level 调度",
+            body:
+              "Static batching 等一批请求凑齐，再等批内最长序列结束，短请求完成后槽位空转。Continuous batching 把调度粒度降到每个 iteration：这一轮 decode 结束后，已完成的序列立即退出，等待队列里的新请求可立即加入；新请求先做 Prefill，再进入 Decode 集合。一个 batch 的组成每轮都会变化，所以也叫 iteration-level scheduling。",
+            bullets: [
+              "Token budget 常由调度器配置，例如每轮最多处理 2048 或 4096 token，不能只按“请求条数”计。",
+              "Mixed batch 可让 Decode token 与 Chunked Prefill token 共存，但 Prefill 太大会抬高同轮其他请求的 TPOT。",
+              "当 KV 显存不足，调度器会 preempt 某些序列；选择谁被抢占要看公平性、请求优先级与重算成本。",
+            ],
+          },
+          {
+            heading: "为什么只看吞吐会做错优化",
+            body:
+              "TTFT 是从请求到达到首 token 的时间，主要受排队与 Prefill 影响；TPOT 是相邻输出 token 的间隔，受每轮 Decode 调度影响；端到端延迟还包含生成全部输出。Goodput 只统计同时满足 TTFT、TPOT 与错误率 SLO 的有效吞吐。把 batch 拉大可能提高 token/s，却使 P99 TPOT 超标，对交互产品并不划算。",
+            bullets: [
+              "长 prompt 整段 Prefill 会独占一轮或数轮资源，Chunked Prefill 用更平滑的切片保护正在 Decode 的请求。",
+              "Chunked Prefill 不会减少总 Prefill 计算，它改变的是延迟分布与调度公平性。",
+              "压测必须模拟真实输入/输出长度、到达过程、并发、取消、缓存命中与长尾，而不是固定 128 token。",
+            ],
+          },
+        ],
+        formula: {
+          label: "服务容量粗算",
+          expression:
+            "Goodput = 满足 TTFT / TPOT / 错误率 SLO 的 token 数 ÷ 时间",
+          note:
+            "另可用 Little's Law 粗估：并发 ≈ 请求到达率 × 平均驻留时间；生成式服务最好按 Prefill、排队、Decode 分段建模。",
+        },
+        interview: {
+          question: "Batch 从 64 加到 128 后吞吐涨了 25%，但 P99 TPOT 从 45ms 涨到 110ms，应该怎么判断是否上线？",
+          answer:
+            "先看业务 SLO 与请求长度分布，以及 goodput 是否真正上升。TPOT 超标会直接损害流式体验，即使 GPU token/s 更高也可能不可用。可以缩小最大 token budget、对长 Prefill 切片、拆出优先级队列或只对离线/低优先级流量启用更大 batch。",
+        },
+        pitfall:
+          "不要把 Continuous Batching 等同于“动态 batch size”；关键是每个 Decode iteration 都能加入新请求、移除已完成请求。",
+        takeaway:
+          "调度器题必须同时出现 Token budget、KV blocks、Prefill/Decode 混批、抢占与 SLO，否则只是背概念。",
+        sourceIds: ["orca-paper", "vllm-docs", "llm-system-design"],
+      },
+      {
+        id: "prefix-speculative",
+        index: "3.3",
+        title: "Prefix Cache 与投机解码",
+        minutes: 22,
+        level: "进阶",
+        summary:
+          "这两个优化都用“额外的小成本”换“少做重复或串行工作”：Prefix Cache 复用已经算过的共同前缀，投机解码用便宜的小模型/树搜索先猜多个 token，再让大模型一次并行验证。",
+        readings: [
+          {
+            heading: "Prefix Cache / RadixAttention",
+            body:
+              "系统用 token 前缀构建 hash 链或 radix tree，叶子/节点映射到已计算的 KV blocks。新请求到达时，沿前缀查找最长可复用块；命中部分直接把物理块挂到自己的 block table，再从分歧 token 之后开始 Prefill。缓存键必须包含模型版本、tokenizer、LoRA/adapter、位置与采样无关的上下文信息，避免错误复用。",
+            bullets: [
+              "收益 ≈ 命中 token 数 × 每 token Prefill 成本；固定 system prompt、few-shot、多轮对话收益最大。",
+              "缓存淘汰要平衡 LRU、块大小与长上下文占位；命中率不是唯一指标，还要看节省的算力与驱逐造成的抖动。",
+              "多租户共享要考虑缓存污染、访问模式侧信道和合规边界；敏感租户应隔离或禁用跨租户共享。",
+            ],
+          },
+          {
+            heading: "Speculative Decoding 的接受与拒绝",
+            body:
+              "Draft model（或 n-gram、Medusa/EAGLE 等 draft head）先连续提出 k 个候选 token；目标模型一轮并行前向计算这 k 个位置的条件分布，再按接受规则逐个接受候选。拒绝后，用目标分布与 draft 分布的修正 residual 采样下一 token，从而保持目标模型的输出分布不变。",
+            bullets: [
+              "加速来自“一次大模型前向验证多个位置”，把原本 k 次 memory-bound 串行 Decode 并行化。",
+              "接受率越高、draft 越便宜、目标模型 batch 越小，收益越明显；高并发使目标模型进入 compute-bound 后，额外验证计算可能抵消收益。",
+              "贪心解码可直接比较 token；随机采样必须按概率比接受，并从归一化后的 residual 分布采样，否则输出分布有偏。",
+            ],
+          },
+        ],
+        formula: {
+          label: "投机解码的直觉上界",
+          expression:
+            "Speedup ≈ 每轮平均接受 token 数 ÷ 每轮总成本（draft + verify）",
+          note:
+            "接受率与 batch 形态是核心；不能只报“一次生成 5 个 token”，要扣掉草稿模型与验证成本。",
+        },
+        interview: {
+          question: "为什么投机解码在低并发长输出时更容易加速，在高并发大 batch 下反而可能变慢？",
+          answer:
+            "低并发 Decode 主要受权重读取带宽限制，多验证几个位置几乎不增加权重读取，却增加每轮有效 token，因此容易加速。高并发大 batch 已把 GPU 推向 compute-bound，验证更多 token 会增加矩阵计算，而草稿与拒绝回退也有成本，整体收益就会下降甚至变负。",
+        },
+        pitfall:
+          "不要忽略随机采样下的分布修正，也不要把 Prefix Cache 说成“按字符串前缀匹配”；必须按 token 与模型状态匹配。",
+        takeaway:
+          "Prefix Cache 省重复 Prefill，投机解码省串行 Decode；两者作用在不同阶段，可同时使用但都要独立评估。",
+        sourceIds: ["vllm-docs", "sglang", "infra-why", "llm-notes"],
+      },
+      {
+        id: "quantization",
+        index: "3.4",
+        title: "量化：从权重量化到 FP8 与 KV Cache",
+        minutes: 25,
+        level: "高频",
+        summary:
+          "量化的收益不是“把数字改小”本身，而是减少权重/KV 的显存与带宽，并在硬件支持时使用更低比特的 Tensor Core。方法选择取决于量化对象、精度容忍、校准数据和 kernel 是否真正消费低比特。",
+        readings: [
+          {
+            heading: "先分清量化对象与精度格式",
+            body:
+              "Weight-only INT4（W4A16）把权重压低，激活仍为 FP16/BF16，主要降低 Decode 权重读取，时延收益直接；W8A8 连激活也量化，可走 INT8 Tensor Core 提高计算吞吐，但 Activation 的离群值使校准更难。KV Cache 量化减少长上下文显存与读取，风险集中在 K 的通道离群值和 attention logits 误差累积。",
+            bullets: [
+              "PTQ 在训练后用量化校准集统计范围；QAT 用伪量化在训练中学习补偿，成本高但可保精度。",
+              "粒度从 per-tensor 到 per-channel / per-group 更细通常更准，但 scale 元数据与 kernel 实现更复杂。",
+              "FP8 E4M3 尾数多、精度高但范围小；E5M2 指数多、范围大但更粗。训练常保留高精度主权重、累加与关键归一化/softmax。",
+            ],
+          },
+          {
+            heading: "GPTQ、AWQ 与 SmoothQuant 分别在修什么",
+            body:
+              "GPTQ 从二阶近似出发，逐列量化并用校准激活的 Hessian/逆 Hessian 信息补偿已量化误差；AWQ 观察到少量显著权重通道更重要，依据激活幅度做通道级缩放来保护它们，降低搜索成本。SmoothQuant 利用线性层等价变换，把激活离群值迁移到更容易量化的权重上，是 W8A8 常见的平滑步骤。",
+            bullets: [
+              "W4A16 只有 kernel 原生把反量化与 GEMM 融合，才能把权重带宽收益变成实际延迟；否则可能只是省显存。",
+              "量化评测至少包含 PPL、任务基准、长上下文、代码/数学、极端输入和不同 batch；短 prompt PPL 不是充分证据。",
+              "KV Cache 低比特若 kernel 不原生支持低比特 Attention，可能省显存却不省读取字节。",
+            ],
+          },
+        ],
+        table: {
+          title: "四类量化方法速查",
+          headers: ["方法 / 格式", "量化什么", "收益与主要风险"],
+          rows: [
+            ["GPTQ", "权重 INT4，常配 A16", "二阶误差补偿；校准与 kernel 依赖强"],
+            ["AWQ", "权重 INT4，常配 A16", "保护显著通道；任务退化仍需评测"],
+            ["SmoothQuant", "等价缩放后 W8A8", "迁移激活离群值；超大 outlier 仍可能失效"],
+            ["FP8 / KV INT8", "权重/激活或历史 K/V", "原生硬件吞吐/带宽收益；缩放、溢出与长文掉点"],
+          ],
+        },
+        interview: {
+          question: "把一个 7B 模型从 FP16 权重量化到 INT4，为什么高 batch 下未必提速 4 倍？",
+          answer:
+            "低 batch Decode 主要受权重读取限制，权重字节降到约 1/4，理论下界也显著下降；但高 batch 下计算逐渐占主导，INT4 权重仍要反量化、少量 scale 元数据会增加访存，且 A16 GEMM 的算力屋顶并未变成 4 倍 FP16。实际收益还受 kernel 效率、KV 读取和调度影响。",
+        },
+        pitfall:
+          "不要把 W4A16、W8A8 与 KV Cache 量化混成一个“INT4 模型”；三者的量化对象、kernel 和误差模型完全不同。",
+        takeaway:
+          "量化题的完整答案是：量化谁 → 多少 bit → 如何缩放/校准 → 哪个 kernel 消费 → 在什么 batch/任务上测到了什么。",
+        sourceIds: ["llm-notes", "vllm-docs", "deepseek-v3", "infra-305"],
+      },
+      {
+        id: "pd-serving-design",
+        index: "3.5",
+        title: "PD 分离与在线推理容量设计",
+        minutes: 26,
+        level: "高频",
+        summary:
+          "PD 分离把 Prefill 与 Decode 放到不同资源池，解决两阶段 SLO 与资源形态冲突；但真正的系统设计题从架构图开始，最后必须落到副本数、显存预算、TTFT/TPOT、路由、降级与压测方法。",
+        readings: [
+          {
+            heading: "为什么把 Prefill 与 Decode 分池",
+            body:
+              "Prefill 由大矩阵乘主导，追求高算力利用率与低 TTFT；Decode 由权重/KV 读取主导，追求大显存、大 batch 与稳定 TPOT。混部时，一个 32K 长 Prefill 可能阻塞同卡 Decode，造成所有在线请求尾延迟抖动。PD 分离让 Prefill Pool 与 Decode Pool 独立扩缩容、选择不同并行与量化策略，并在 Pool 间传输 KV Cache。",
+            bullets: [
+              "代价是 KV 传输延迟与网络占用、两池资源不能完全共享、Prefill/Decode 副本必须匹配 KV layout 与模型版本。",
+              "长 prompt、长输出、强 TTFT/TPOT SLO 时 PD 分离更可能有收益；短请求、低负载时本地混部可能更高效。",
+              "若 KV transfer 的固定延迟已经超过混部排队节省，分离反而拖慢 TTFT。",
+            ],
+          },
+          {
+            heading: "把 100 QPS 设计题算成数字",
+            body:
+              "先问清输入/输出长度分布、峰值与均值、模型精度、上下文上限和多模型比例。以 7B FP16、平均输入 2K、输出 500 为例：权重约 14GB，剩余显存要容纳 KV 峰值与 workspace；每条序列 KV = 2 × S × L × H_kv × d_head × bytes。通过压测得到单副本在 SLO 下的 goodput g，再按峰值所需 token/s 与 N+1 冗余计算副本，而不是用理论峰值直接除 QPS。",
+            bullets: [
+              "副本数 ≈ 峰值所需有效吞吐 ÷ 单副本 SLO 有效吞吐；还要检查 KV 并发上限与冷启动。",
+              "高频模型常驻、长尾模型池化或按需冷启动；路由层同时做鉴权、限流、排队、灰度、降级和取消。",
+              "扩展路径：先在单副本内调 batching/缓存/量化，再扩副本；当 SLO 被阶段互相干扰时再考虑 PD 分离。",
+              "10× 流量与输入长度翻倍时，先重算 KV 与 Prefill FLOPs，再决定扩 Prefill、扩 Decode 还是拆模型路由。",
+            ],
+          },
+        ],
+        formula: {
+          label: "推理容量设计的最小闭环",
+          expression:
+            "副本数 ≈ Peak Effective Tokens/s ÷ Per-Replica Goodput　；　显存 = 权重 + KV 峰值 + Workspace",
+          note:
+            "QPS 要通过输入/输出长度分布转成 Prefill 与 Decode token 流量；不要直接把 QPS 当 GPU 需求。",
+        },
+        interview: {
+          question: "设计 7B 在线推理服务，100 QPS、输入 2K、输出 500、TTFT < 1s、P99 TPOT < 80ms，你会先问什么？",
+          answer:
+            "先问峰值/均值比、长度分布、上下文上限、输出最大长度、流式取消、模型精度、多模型占比、可用 GPU 与预算。随后算每个请求的 Prefill token 量与 Decode token 量，做单副本压测得到 SLO 内 goodput，再算副本与 KV 并发；架构上补网关、队列、PagedAttention/continuous batching、Prefix Cache、量化评估、灰度与降级。",
+        },
+        pitfall:
+          "系统设计最常见的失分不是没画 K8s，而是没有长度分布、公式和单副本压测口径。",
+        takeaway:
+          "把 PD 分离放在“混部压测证明阶段互相干扰”之后；先算账、再画架构、最后说明什么证据会让你上 PD。",
+        sourceIds: ["vllm-docs", "llm-system-design", "ai-system-design", "paged-attention"],
+      },
+    ],
+  },
+  {
+    id: "week-4",
+    week: "W04",
+    title: "平台：把系统讲圆",
+    subtitle: "K8s / 调度 → 网络存储 → 可靠性 → 系统设计",
+    theme: "平台与表达",
+    outcome:
+      "能从 GPU 调度、网络存储、可靠性与可观测性出发，完整回答千卡训练平台和在线推理平台设计，并用“假设—计算—架构—指标—故障—演进”组织 45 分钟面试。",
+    chapters: [
+      {
+        id: "gpu-scheduling",
+        index: "4.1",
+        title: "Kubernetes GPU 调度、隔离与多租户",
+        minutes: 22,
+        level: "高频",
+        summary:
+          "平台不是在 YAML 里写 `nvidia.com/gpu: 1` 就结束了。真正的 GPU 调度要同时解决资源上报、成组启动、拓扑放置、隔离强度、优先级抢占、碎片与配额计费。",
+        readings: [
+          {
+            heading: "Device Plugin 与原生的局限",
+            body:
+              "Kubernetes 通过 Device Plugin 上报 `nvidia.com/gpu` 这样的扩展资源，调度器按 Pod 申请的数量分配整卡。原生调度器对 GPU 拓扑、NVLink 域、NUMA、网络 rail 与跨节点 gang 约束理解有限，也不擅长处理多卡任务“要么一起启动，要么都不启动”的原子性；因此大规模训练通常叠加 Volcano、Kueue 或自研调度器。",
+            bullets: [
+              "Gang scheduling 保证一个分布式任务的 N 个 worker 同时拿齐资源，否则全部释放，避免占卡等待。",
+              "拓扑感知要同时看节点内 NVLink/NUMA、节点间 IB/RoCE rail 与存储带宽；8 卡任务可能需要特定 8 卡机或交换机组。",
+              "调度器不只最大化 GPU 数量利用，还要平衡碎片、等待时间、优先级、公平性与单位有效产出。",
+            ],
+          },
+          {
+            heading: "整卡、MIG、MPS 与 time-slicing",
+            body:
+              "整卡隔离最干净；MIG 把 GPU 切成带独立显存与 SM 的硬件实例，隔离最好但切分粒度受限且大任务碎片化；MPS 允许多进程共享 GPU，通过计算配额与有限显存隔离减少上下文切换，但故障与安全隔离弱于 MIG；time-slicing 按时间片暴露多个虚拟 GPU，适合开发/批处理，不具备强性能与故障隔离，不宜承载严格在线 SLO。",
+            bullets: [
+              "推理多租户还要隔离模型缓存、KV/Prefix Cache 命名空间、权重目录、网络、日志与凭证。",
+              "配额要支持 tenant → project → queue 的层级，并考虑借用与抢占；低优先级任务应可 checkpoint 或被驱逐。",
+              "计费口径最好包含 GPU-second、显存、存储与网络，而不是只看任务运行时间。",
+            ],
+          },
+        ],
+        table: {
+          title: "GPU 共享方案怎么选",
+          headers: ["方案", "隔离 / 调度特点", "适用与边界"],
+          rows: [
+            ["整卡", "硬件资源独占，隔离最好", "大训练、大推理、强 SLO；碎片可能高"],
+            ["MIG", "硬件实例，独立显存与 SM", "稳定多租户推理；切分粒度受限"],
+            ["MPS", "进程共享，计算配额", "同信任域、互补负载；故障隔离有限"],
+            ["Time-slicing", "时间片轮流，多份虚拟 GPU", "开发测试、低利用率批处理；不适合强隔离"],
+          ],
+        },
+        interview: {
+          question: "一个 8 卡分布式任务提交后一直 pending，控制台显示集群总空闲卡数大于 8，为什么？",
+          answer:
+            "可能空闲卡分散在 3 个节点，不满足单机 8 卡或拓扑约束；也可能用了 gang scheduling，需要 8 个 worker 同时满足 CPU/内存/网络/存储；还可能是配额、污点、亲和性、镜像缓存或卷挂载不满足。先看调度器事件中的失败原因，再区分资源碎片、拓扑约束与控制面规则。",
+        },
+        pitfall:
+          "不要把 time-slicing 当成强隔离的多租户方案；它只是让多个工作负载更容易分时看到 GPU。",
+        takeaway:
+          "平台回答的主线是“资源模型 → 调度约束 → 隔离方案 → 公平/抢占 → 计费与利用率”，每个结论都要落到任务形态。",
+        sourceIds: ["k8s-gpu", "ray-docs", "infra-305"],
+      },
+      {
+        id: "network-storage-data",
+        index: "4.2",
+        title: "网络、存储与数据管线",
+        minutes: 24,
+        level: "核心",
+        summary:
+          "训练集群的上限不仅由 GPU 决定：集合通信依赖低尾延迟网络，checkpoint 与数据加载依赖存储突发带宽，GPU 利用率经常被数据管线或慢节点拖低。",
+        readings: [
+          {
+            heading: "RDMA、InfiniBand 与 RoCE",
+            body:
+              "RDMA 允许网卡直接读写已注册内存，绕过内核协议栈和多次拷贝，提供高带宽、低 CPU 开销与低尾延迟，适合 AllReduce、All-to-All 与 KV transfer。InfiniBand 是专用端到端网络，管理、拥塞与生态完整；RoCE 在以太网上实现 RDMA，成本与生态更友好，但需要无损网络、PFC/ECN、DCQCN 与严格运维。GPU Direct RDMA 还能减少主机内存绕行。",
+            bullets: [
+              "Fat-Tree 控制东西向流量的收敛比；Rail-Optimized 让同编号 GPU 走同一 rail，便于把 TP=8 留在机内并把跨机流量限制在对应 rail。",
+              "拓扑感知调度要把通信最重的 rank 放在同 NVLink、同 leaf、同 rail；TCP/RDMA 的拓扑错配会让 scaling efficiency 骤降。",
+              "平均带宽够不代表同步任务快，拥塞与 jitter 会让最快 rank 反复等最慢 rank。",
+            ],
+          },
+          {
+            heading: "数据加载与存储的三类负载",
+            body:
+              "数据集更看流式吞吐、随机读与元数据；checkpoint 看突发并发写、原子提交与恢复速度；模型产物看容量、版本分发与冷热分层。典型优化路径是并行文件系统/NVMe 缓存热数据、对象存储归档冷数据、大文件分片顺序读、预取双缓冲、固定内存异步 H2D；海量小文件会先打爆元数据服务。",
+            bullets: [
+              "GPU 规律性空洞：查 DataLoader worker、CPU、磁盘/对象存储、解码增强与 H2D，而不是只增加 worker。",
+              "num_workers 受 CPU、内存、句柄和上下文切换限制；预取太深会放大延迟与内存占用。",
+              "Checkpoint 需先写临时版本、分片/异步完成后提交 manifest，再允许其他 rank 引用；否则会恢复半份文件。",
+            ],
+          },
+        ],
+        table: {
+          title: "训练链路的四层瓶颈",
+          headers: ["层", "优先指标", "典型优化"],
+          rows: [
+            ["数据管线", "input wait、样本吞吐、CPU/IO", "预取、缓存、并行读取、GPU decode"],
+            ["机内网络", "NVLink 利用率、PCIe/NUMA", "TP 放机内、NUMA/网卡亲和"],
+            ["跨机网络", "IB/RoCE 吞吐、重传、jitter", "rail-aware、拓扑调度、拥塞控制"],
+            ["存储", "突发带宽、IOPS、元数据延迟", "大文件、并行 FS、异步 checkpoint、分层缓存"],
+          ],
+        },
+        interview: {
+          question: "训练每隔几分钟 GPU 利用率就掉到 0，可能不是网络，如何排查数据管线？",
+          answer:
+            "用 timeline 对齐 GPU kernel、DataLoader wait 与存储 IO，看空洞是否周期性出现在每个 epoch、shuffle 或 checkpoint 时刻。再分别测样本解码 CPU、随机读 IOPS、顺序带宽、H2D 与小文件元数据，逐段缩小；用预取与缓存验证假设，而不是一次把所有 worker 拉满。",
+        },
+        pitfall:
+          "不要把“网卡总带宽”当训练通信性能，也不要把存储容量单价当唯一选型指标；尾延迟和元数据吞吐更常决定体验。",
+        takeaway:
+          "把集群看成一台分布式计算机：网络是总线，存储是内存层次，数据管线是持续输入；三者都要用时间线而不是孤立平均值定位。",
+        sourceIds: ["nccl-docs", "infra-305", "infra-why"],
+      },
+      {
+        id: "reliability-observability",
+        index: "4.3",
+        title: "Checkpoint、容错与四层可观测性",
+        minutes: 23,
+        level: "高频",
+        summary:
+          "千卡任务里故障是常态。可靠的训练平台必须把“保存点、检测故障、重建通信组、恢复训练状态”做成协议；可观测性则要能从业务慢请求一路追到节点、GPU 与通信。",
+        readings: [
+          {
+            heading: "从 Checkpoint 到可恢复训练",
+            body:
+              "完整训练状态不只有 model weight，还包括 optimizer states、LR scheduler、gradient scaler、RNG、数据采样位置、并行切分元数据与全局 step。同步保存会让所有 GPU 停下来等待共享存储；大规模常用分片并行写、后台拷贝、周期异步 checkpoint 与上一份已验证快照双缓冲。并行度变化后，还要通过重分片工具恢复。",
+            bullets: [
+              "有效训练时间占比 ≈ 无故障训练时间 /（训练时间 + 保存开销 + 故障恢复时间）；保存间隔要围绕 MTBF 与写入成本算。",
+              "故障检测要覆盖进程退出、心跳失联、GPU Xid、ECC、网络链路与性能 straggler；rank monitor 是训练任务的一部分。",
+              "恢复时重新 rendezvous、分配拓扑、加载分片并按原数据进度 seek；只恢复到“第 N 步权重”会造成样本重复或遗漏。",
+            ],
+          },
+          {
+            heading: "四层指标与一条 Request Trace",
+            body:
+              "硬件层看 GPU 利用率、显存、SM 时钟、温度、功耗、ECC/Xid、NVLink/IB；运行时看 batch/token budget、KV block、queue、Prefix 命中、NCCL 时间与算子占比；请求层看 TTFT、TPOT、tokens、取消、错误与路由；质量层看拒答、格式、任务评测与漂移。用 request_id 与 trace_id 把网关、调度、Prefill、KV transfer、Decode、流式响应串成一条时间线。",
+            bullets: [
+              "GPU 平均利用率低可能是数据等待、通信、同步、慢节点或伪空闲；必须分阶段看。",
+              "告警绑定用户 SLO 与资源风险：最老排队时间、KV 水位、错误预算、checkpoint 成功率、待恢复时长。",
+              "高基数标签（租户、模型、长度桶）要控制成本，重要维度可放日志/trace，指标做聚合。",
+            ],
+          },
+        ],
+        table: {
+          title: "四层可观测性指标字典",
+          headers: ["层", "代表指标", "能回答的问题"],
+          rows: [
+            ["硬件 / 集群", "GPU util、Xid、ECC、IB retrans、温度", "是不是某张卡或链路异常？"],
+            ["运行时", "queue、batch、KV blocks、NCCL、operator time", "卡在调度、显存、通信还是算子？"],
+            ["请求 / 质量", "TTFT、TPOT、P99、错误、tokens、评测", "用户为什么慢或结果变差？"],
+            ["任务 / 成本", "有效训练占比、恢复时长、goodput、单位成本", "平台是否真的高效可靠？"],
+          ],
+        },
+        interview: {
+          question: "一个在线请求 TTFT 高，但 TPOT 正常，请给出从入口到 GPU 的排查顺序。",
+          answer:
+            "先用 trace 拆网关排队、Tokenize、路由、调度等待、Prefill 计算与流式首包。若集中在调度等待，查队列、admission、长 Prefill 抢占；若在 Prefill 计算，查输入长度、batching、KV 水位、MIG 争用与慢节点；若网关到首包之间有空档，查网络、序列化、流式 flush 与前端缓冲。TPOT 正常说明 Decode 阶段和权重读取基本健康。",
+        },
+        pitfall:
+          "不要把监控等同于几张 GPU 利用率图；没有 request trace 和训练状态提交协议，无法做根因定位与可靠恢复。",
+        takeaway:
+          "可靠性的主线是“训练状态完整 + 提交原子 + 故障可检测 + 拓扑可重建”；可观测性的主线是“从症状关联到硬件与请求”。",
+        sourceIds: ["vllm-docs", "infra-305", "ai-system-design"],
+      },
+      {
+        id: "thousand-gpu-platform",
+        index: "4.4",
+        title: "系统设计：1000 卡训练平台",
+        minutes: 28,
+        level: "高频",
+        summary:
+          "1000 卡平台不是 Kubernetes 的放大版，而是一套把任务声明、拓扑调度、运行时、数据与 checkpoint、故障恢复、配额与成本组织起来的控制面与数据面系统。",
+        readings: [
+          {
+            heading: "先定义需求、SLO 与非目标",
+            body:
+              "45 分钟设计题前 5 分钟先补齐：用户是谁（研究员、训练工程师、外部租户）、任务形态（单机开发、百卡预训练、长尾推理微调）、规模（1000 卡、目标利用率、排队目标）、可靠性（故障后多久恢复）、数据与模型规模、隔离和预算。把非目标也说出，例如首版不做跨地域、不做在线服务 SLA，让范围可控。",
+            bullets: [
+              "核心 SLO：排队时间、分配率、有效训练时间占比、GPU 利用率、checkpoint 成功率、恢复时长 MTTR、单位 GPU-hour 成本。",
+              "容量估算先算控制面频率、调度 QPS、日志/trace 吞吐、checkpoint 突发带宽与元数据 ops，而不是只算 1000 张卡。",
+              "把任务分为在线推理、训练、交互开发与批处理，资源模型不同；允许低优先级借用但必须可抢占与可恢复。",
+            ],
+          },
+          {
+            heading: "控制面、数据面与故障状态机",
+            body:
+              "控制面接收不可变任务声明（镜像、入口、资源形状、并行拓扑、数据与配额、优先级、最大时长），经校验、配额、队列进入调度器；调度器用 gang scheduling 原子分配，结合拓扑、亲和、抢占代价与 backfill。运行时负责 rendezvous、配置注入、镜像/数据缓存、指标日志与 checkpoint 服务。节点 monitor 检测故障后驱动状态机：Running → Suspect → Failed → Requeue → Recovering → Running。",
+            bullets: [
+              "数据面拆管理网络、存储网络与 GPU 计算网络；大任务做 rail-aware 放置和 NCCL 自检。",
+              "Checkpoint 服务分片异步写到热存储，完成后提交 manifest；低优先级任务被抢占前也走同一提交路径。",
+              "10× 演进：从单集群扩到多集群时，增加联邦调度、数据/镜像分发与跨集群身份，而不是把 etcd 无限放大。",
+            ],
+          },
+        ],
+        formula: {
+          label: "平台容量与健康度",
+          expression:
+            "有效训练时间占比 = 有效计算时间 /（有效计算 + 故障 + 恢复 + 等待保存）",
+          note:
+            "1000 卡平台的优化目标不是“每张卡都显示忙”，而是高价值任务在约束下产生更多可复现的有效训练步。",
+        },
+        interview: {
+          question: "为什么低优先级训练任务也必须支持 checkpoint，而不是直接 kill？",
+          answer:
+            "如果抢占总是从头开始，被抢占任务的浪费会累积，平台有效吞吐下降，用户也不敢提交长任务。可选方案是允许可恢复任务在抢占前保存或用最近提交点重排队，并在调度时把“已投入训练时间/恢复成本”计入抢占代价；不可恢复短任务则放独立队列。",
+        },
+        pitfall:
+          "不要只列 Kubernetes、Prometheus、Redis。系统设计必须给出资源模型、调度决策、状态机、提交协议、数据流、指标与 10× 变化。",
+        takeaway:
+          "把平台讲成两个闭环：任务从提交到运行的控制闭环，以及 GPU、存储、网络和 checkpoint 产生的数据闭环。",
+        sourceIds: ["k8s-gpu", "ray-docs", "infra-305", "ai-system-design"],
+      },
+      {
+        id: "interview-delivery",
+        index: "4.5",
+        title: "45 分钟系统设计表达与项目复盘",
+        minutes: 25,
+        level: "高频",
+        summary:
+          "最后一章不是知识清单，而是如何把前四周内容组织成面试官听得懂、追得下、记得住的答案。好答案总是先量化需求，再画数据流，再用故障与 10× 演进检验。",
+        readings: [
+          {
+            heading: "系统设计五步骨架",
+            body:
+              "第一步圈定需求：把“设计一个 LLM 推理平台”改写成模型规模、长度分布、峰值 QPS、TTFT/TPOT、可用 GPU、容灾与预算。第二步算容量：算权重、KV、Prefill/Decode token 流量、单副本 goodput 与副本数。第三步画数据流：网关→鉴权/限流→路由→队列→调度→Prefill/Decode→缓存/降级→流式输出。第四步定指标：性能、利用率、质量、成本、可靠性各 1–2 个。第五步做取舍与演进：主方案、备选方案、触发切换的证据、10× 时先崩哪层。",
+            bullets: [
+              "每个组件都说“输入、状态、输出、失败模式”，避免把架构图画成没有数据流的 Logo 墙。",
+              "主动给假设，并把估算写在白板上；不确定的数字用变量保留，面试官改条件时能继续推。",
+              "先说主路径，再讲降级、灰度、回滚；不要一开始陷进细节。",
+            ],
+          },
+          {
+            heading: "项目复盘：用证据代替形容词",
+            body:
+              "项目介绍用四段：基线是什么、瓶颈如何被证明、方案为什么选它而不是备选、上线后收益与代价是什么。每个性能数字都要有口径：batch、输入输出长度、GPU 型号、精度、并发、分位数、是否含网络与前后处理。再准备一次失败或回归：你如何定位、如何回滚、如何避免再次发生。",
+            bullets: [
+              "弱表达：“我优化了 vLLM，吞吐提升了 2 倍。”强表达：“在 8×A100、输入 2K/输出 500、TP=2 下，goodput 从 X 到 Y，P99 TPOT 保持 <80ms；消融显示 continuous batching + Prefix Cache 贡献占大头。”",
+              "备选方案至少讲一个：为什么没有直接上 PD 分离、为什么选 AWQ 而非 GPTQ、为什么用 FSDP 而非 ZeRO-3 外部实现。",
+              "反问优先问团队真实约束：GPU 规模/拓扑、主要负载、当前 SLO、线上最痛故障、接下来 6 个月要扩哪一层。",
+            ],
+          },
+        ],
+        table: {
+          title: "一个强答案与弱答案的差别",
+          headers: ["环节", "弱答案", "强答案"],
+          rows: [
+            ["需求", "“高并发、低延迟”", "输入 2K/输出 500，峰值 100 QPS，TTFT<1s，TPOT P99<80ms"],
+            ["容量", "“多部署几台 GPU”", "权重 14GB，算 KV 上限，压测单副本 goodput，再算副本与冗余"],
+            ["取舍", "“用 vLLM 和 K8s”", "混部起步；压测证明阶段干扰后，再把 Prefill/Decode 分池"],
+            ["项目", "“性能提升 2 倍”", "给基线、口径、消融、回归与代价，数字可复算"],
+          ],
+        },
+        interview: {
+          question: "面试官在你画完推理架构后问：“为什么要这么复杂？”你应该怎么回答？",
+          answer:
+            "回到约束与证据：哪一项 SLO 或资源限制迫使这个组件存在，去掉它会发生什么，是否有更简单备选，以及什么验证结果会让你改回简单方案。例如 PD 分离不是默认组件，只有当混部压测显示长 Prefill 显著伤害 TPOT，且收益高于 KV 传输与资源池碎片成本时才引入。",
+        },
+        pitfall:
+          "不要在系统设计开头堆组件名，也不要在项目复盘中只讲成功结果。面试官真正判断的是：你能否定义问题、量化约束、解释取舍并验证结果。",
+        takeaway:
+          "四周知识最终收敛成一句话：先用数字定义约束，再用数据流和机制解释方案，最后用指标、故障和 10× 演进证明判断。",
+        sourceIds: ["llm-system-design", "ai-system-design", "infra-305", "llm-notes"],
+      },
+    ],
+  },
+];

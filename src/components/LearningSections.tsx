@@ -2,11 +2,15 @@ import {
   ArrowRight,
   ArrowUpRight,
   Binary,
+  BookOpen,
   Check,
   CheckCircle2,
+  CircleHelp,
+  Clock3,
   Compass,
   Cpu,
   Database,
+  ExternalLink,
   Gauge,
   Layers3,
   ServerCog,
@@ -19,9 +23,17 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { MODULES, ROADMAP } from "../data/curriculum";
+import { MODULES } from "../data/curriculum";
 import { QUESTIONS } from "../data/questions";
-import type { KnowledgeModule, ModuleId } from "../types";
+import { ROADMAP } from "../data/roadmap";
+import { SOURCES } from "../data/sources";
+import type {
+  KnowledgeModule,
+  ModuleId,
+  RoadmapChapter,
+  RoadmapWeek,
+  SourceItem,
+} from "../types";
 
 const MODULE_ICONS: Record<ModuleId, LucideIcon> = {
   "gpu-cuda": Cpu,
@@ -37,6 +49,12 @@ const MODULE_ICONS: Record<ModuleId, LucideIcon> = {
 const MODULE_MAP = Object.fromEntries(
   MODULES.map((module) => [module.id, module]),
 ) as Record<ModuleId, KnowledgeModule>;
+
+const SOURCE_MAP = Object.fromEntries(
+  SOURCES.map((source) => [source.id, source]),
+) as Record<string, SourceItem>;
+
+const WEEK_ACCENTS = ["#ff5c35", "#0f9088", "#2e62d6", "#df4b72"];
 
 function percent(value: number, total: number) {
   return total === 0 ? 0 : Math.round((value / total) * 100);
@@ -75,20 +93,35 @@ export function SectionHeading({
 interface RoadmapSectionProps {
   roadmapChecks: string[];
   onToggleTask: (id: string) => void;
-  totalTasks: number;
+  totalChapters: number;
 }
 
 export function RoadmapSection({
   roadmapChecks,
   onToggleTask,
-  totalTasks,
+  totalChapters,
 }: RoadmapSectionProps) {
   const [activeWeek, setActiveWeek] = useState(0);
+  const [activeChapterId, setActiveChapterId] = useState(
+    ROADMAP[0].chapters[0].id,
+  );
   const week = ROADMAP[activeWeek];
-  const weekDone = week.days.filter((day) =>
-    roadmapChecks.includes(`${week.id}:${day.day}`),
+  const weekDone = week.chapters.filter((chapter) =>
+    roadmapChecks.includes(`${week.id}:${chapter.id}`),
   ).length;
-  const weekPercent = percent(weekDone, week.days.length);
+  const weekPercent = percent(weekDone, week.chapters.length);
+
+  const selectWeek = (index: number) => {
+    setActiveWeek(index);
+    setActiveChapterId(ROADMAP[index].chapters[0].id);
+  };
+
+  const jumpToChapter = (chapterId: string) => {
+    setActiveChapterId(chapterId);
+    document
+      .getElementById(`lesson-${week.id}-${chapterId}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   return (
     <section id="roadmap" className="content-section roadmap-section">
@@ -96,14 +129,14 @@ export function RoadmapSection({
         <SectionHeading
           index="01"
           eyebrow="STUDY ROADMAP"
-          title="四周，把知识变成可讲出的答案"
-          description="每周一个主线目标，每天一个可验收产出。勾选会保存在浏览器里，不需要登录。"
+          title="四周知识讲义：把原理讲到能推导"
+          description="每周 5 节完整讲义，从核心结论、工作机制、公式与对比表，一直讲到面试问法和常见误区。章节目录与已读进度只是导航，正文才是主体。"
           aside={
             <div className="roadmap-total">
-              <span>总任务</span>
+              <span>已读章节</span>
               <strong>
                 {roadmapChecks.length}
-                <small> / {totalTasks}</small>
+                <small> / {totalChapters}</small>
               </strong>
             </div>
           }
@@ -111,8 +144,8 @@ export function RoadmapSection({
 
         <div className="week-tabs" role="tablist" aria-label="学习周">
           {ROADMAP.map((item, index) => {
-            const done = item.days.filter((day) =>
-              roadmapChecks.includes(`${item.id}:${day.day}`),
+            const done = item.chapters.filter((chapter) =>
+              roadmapChecks.includes(`${item.id}:${chapter.id}`),
             ).length;
             return (
               <button
@@ -121,12 +154,12 @@ export function RoadmapSection({
                 role="tab"
                 aria-selected={activeWeek === index}
                 className={activeWeek === index ? "is-active" : ""}
-                onClick={() => setActiveWeek(index)}
+                onClick={() => selectWeek(index)}
               >
                 <span>{item.week}</span>
                 <strong>{item.theme}</strong>
                 <small>
-                  {done}/{item.days.length}
+                  {done}/{item.chapters.length}
                 </small>
               </button>
             );
@@ -140,10 +173,31 @@ export function RoadmapSection({
             </span>
             <h3>{week.title}</h3>
             <p className="roadmap-subtitle">{week.subtitle}</p>
+
+            <nav className="roadmap-outline" aria-label={`${week.week} 章节目录`}>
+              <span>本章讲义</span>
+              {week.chapters.map((chapter) => (
+                <button
+                  key={chapter.id}
+                  type="button"
+                  className={
+                    activeChapterId === chapter.id ? "is-active" : ""
+                  }
+                  onClick={() => jumpToChapter(chapter.id)}
+                >
+                  <small>{chapter.index}</small>
+                  <strong>{chapter.title}</strong>
+                  {roadmapChecks.includes(`${week.id}:${chapter.id}`) && (
+                    <Check size={14} />
+                  )}
+                </button>
+              ))}
+            </nav>
+
             <div className="roadmap-outcome">
               <Target size={20} />
               <div>
-                <span>本周验收标准</span>
+                <span>学完这五节，你应该能</span>
                 <p>{week.outcome}</p>
               </div>
             </div>
@@ -156,42 +210,192 @@ export function RoadmapSection({
                 <span style={{ width: `${weekPercent}%` }} />
               </div>
               <p>
-                {weekDone} / {week.days.length} 天任务已完成
+                {weekDone} / {week.chapters.length} 节讲义已读完
               </p>
             </div>
           </div>
 
-          <div className="roadmap-days">
-            {week.days.map((day) => {
-              const taskId = `${week.id}:${day.day}`;
-              const checked = roadmapChecks.includes(taskId);
-              return (
-                <button
-                  key={taskId}
-                  type="button"
-                  className={`roadmap-day ${checked ? "is-done" : ""}`}
-                  aria-pressed={checked}
-                  onClick={() => onToggleTask(taskId)}
-                >
-                  <span className="day-check">
-                    {checked ? <Check size={16} /> : <span />}
-                  </span>
-                  <span className="day-badge">{day.day}</span>
-                  <span className="day-copy">
-                    <strong>{day.title}</strong>
-                    <span>{day.task}</span>
-                  </span>
-                  <span className="day-output">
-                    <small>OUTPUT</small>
-                    {day.output}
-                  </span>
-                </button>
-              );
-            })}
+          <div className="roadmap-lessons">
+            {week.chapters.map((chapter) => (
+              <LessonCard
+                key={`${week.id}:${chapter.id}`}
+                week={week}
+                weekIndex={activeWeek}
+                chapter={chapter}
+                checked={roadmapChecks.includes(`${week.id}:${chapter.id}`)}
+                active={activeChapterId === chapter.id}
+                onActivate={() => setActiveChapterId(chapter.id)}
+                onToggle={() => onToggleTask(`${week.id}:${chapter.id}`)}
+              />
+            ))}
           </div>
         </div>
       </div>
     </section>
+  );
+}
+
+interface LessonCardProps {
+  week: RoadmapWeek;
+  weekIndex: number;
+  chapter: RoadmapChapter;
+  checked: boolean;
+  active: boolean;
+  onActivate: () => void;
+  onToggle: () => void;
+}
+
+function LessonCard({
+  week,
+  weekIndex,
+  chapter,
+  checked,
+  active,
+  onActivate,
+  onToggle,
+}: LessonCardProps) {
+  const sourceLinks = Array.from(new Set(chapter.sourceIds))
+    .map((id) => SOURCE_MAP[id])
+    .filter((source): source is SourceItem => Boolean(source));
+
+  return (
+    <article
+      id={`lesson-${week.id}-${chapter.id}`}
+      className={`lesson-card ${active ? "is-active" : ""} ${
+        checked ? "is-checked" : ""
+      }`}
+      style={
+        { "--lesson-accent": WEEK_ACCENTS[weekIndex] } as CSSProperties
+      }
+      onMouseEnter={onActivate}
+    >
+      <header className="lesson-head">
+        <div className="lesson-meta">
+          <span className="lesson-index">{chapter.index}</span>
+          <span className={`lesson-level lesson-level--${chapter.level}`}>
+            {chapter.level}
+          </span>
+          <span>
+            <Clock3 size={14} />
+            {chapter.minutes} 分钟
+          </span>
+        </div>
+        <h3>{chapter.title}</h3>
+        <p className="lesson-summary">{chapter.summary}</p>
+      </header>
+
+      <div className="lesson-body">
+        <div className="lesson-readings">
+          {chapter.readings.map((reading) => (
+            <section className="lesson-reading" key={reading.heading}>
+              <h4>{reading.heading}</h4>
+              <p>{reading.body}</p>
+              {reading.bullets && (
+                <ul>
+                  {reading.bullets.map((bullet) => (
+                    <li key={bullet}>
+                      <CheckCircle2 size={16} />
+                      <span>{bullet}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          ))}
+        </div>
+
+        {chapter.formula && (
+          <div className="lesson-formula">
+            <div>
+              <BookOpen size={17} />
+              <span>{chapter.formula.label}</span>
+            </div>
+            <code>{chapter.formula.expression}</code>
+            <p>{chapter.formula.note}</p>
+          </div>
+        )}
+
+        {chapter.table && (
+          <div className="lesson-table-block">
+            <div className="lesson-table-title">
+              <span>COMPARE</span>
+              <strong>{chapter.table.title}</strong>
+            </div>
+            <div className="lesson-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    {chapter.table.headers.map((header) => (
+                      <th key={header}>{header}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {chapter.table.rows.map((row) => (
+                    <tr key={row[0]}>
+                      {row.map((cell, index) => (
+                        <td key={`${row[0]}:${index}`}>{cell}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        <div className="lesson-coach">
+          <section className="lesson-interview">
+            <div className="lesson-coach-label">
+              <CircleHelp size={16} />
+              面试会这样问
+            </div>
+            <h4>{chapter.interview.question}</h4>
+            <p>{chapter.interview.answer}</p>
+          </section>
+          <section className="lesson-pitfall">
+            <div className="lesson-coach-label">
+              <Zap size={16} />
+              易错点 / 追问边界
+            </div>
+            <p>{chapter.pitfall}</p>
+          </section>
+        </div>
+
+        <div className="lesson-sources">
+          <span>延伸阅读</span>
+          <div>
+            {sourceLinks.map((source) => (
+              <a
+                key={source.id}
+                href={source.url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {source.title}
+                <ExternalLink size={12} />
+              </a>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <footer className="lesson-foot">
+        <div className="lesson-takeaway">
+          <span>一句话记忆</span>
+          <p>{chapter.takeaway}</p>
+        </div>
+        <button
+          type="button"
+          className={`lesson-read-button ${checked ? "is-done" : ""}`}
+          aria-pressed={checked}
+          onClick={onToggle}
+        >
+          {checked ? <CheckCircle2 size={17} /> : <BookOpen size={17} />}
+          {checked ? "已读完" : "这一节看懂了"}
+        </button>
+      </footer>
+    </article>
   );
 }
 

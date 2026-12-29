@@ -1,7 +1,6 @@
 import type {
   CompanyProfile,
   KnowledgeModule,
-  RoadmapWeek,
   RoleTrack,
 } from "../types";
 
@@ -127,77 +126,6 @@ export const MODULES: KnowledgeModule[] = [
     mustKnow: ["SLO 与容量估算", "训练 / 推理平台架构", "灰度、评测与降级"],
     mentalModel: "先量化需求，再画数据流，最后用故障模式和 10× 流量检验设计；每个组件都要有数字和取舍。",
     interviewAngle: "优秀答案会主动说假设、算显存与 QPS、定义指标，并解释为什么不是另一个方案。",
-  },
-];
-
-export const ROADMAP: RoadmapWeek[] = [
-  {
-    id: "week-1",
-    week: "W01",
-    title: "地基：先把账算对",
-    subtitle: "Transformer → GPU → Roofline → 显存账本",
-    theme: "性能直觉",
-    outcome: "能独立完成 7B 模型的权重、KV Cache、训练状态显存估算，并判断一个算子是 compute-bound 还是 memory-bound。",
-    days: [
-      { day: "D1", title: "Transformer 推理链路", task: "手画一次 MHA 的 Q/K/V 形状与 KV Cache 生命周期", output: "一张形状推导图" },
-      { day: "D2", title: "GPU 执行模型", task: "梳理 Grid、Block、Warp、SM 与内存层次；写 vector add", output: "CUDA 入门笔记" },
-      { day: "D3", title: "访存与 Roofline", task: "练习合并访存、Bank Conflict、算术强度与 ridge point", output: "3 个 kernel 瓶颈判断" },
-      { day: "D4", title: "显存公式", task: "分别估算 FP16 训练、LoRA、推理权重与 KV Cache", output: "显存计算器草稿" },
-      { day: "D5", title: "FlashAttention", task: "解释 tiling 与 online softmax 为什么避免实例化 N×N 矩阵", output: "IO-aware 口述稿" },
-      { day: "D6", title: "7B 推理题", task: "给定带宽与序列长度，估算单 token 下界与最大并发", output: "一页计算题" },
-      { day: "D7", title: "闭卷自测", task: "从题库抽 8 题，限时 35 分钟口述并录音复盘", output: "薄弱项清单" },
-    ],
-  },
-  {
-    id: "week-2",
-    week: "W02",
-    title: "训练：把模型切开",
-    subtitle: "DDP → ZeRO / FSDP → TP / PP / EP → NCCL",
-    theme: "分布式训练",
-    outcome: "能为 70B 模型给出 DP、TP、PP、EP 的组合草案，说明每份显存与通信落在哪条链路上。",
-    days: [
-      { day: "D1", title: "DDP 与梯度同步", task: "梳理 gradient bucketing、all-reduce 与 effective batch", output: "DDP 数据流图" },
-      { day: "D2", title: "ZeRO / FSDP", task: "对比 ZeRO-1/2/3 与 FSDP 切分对象、通信和适用场景", output: "对照表" },
-      { day: "D3", title: "Tensor Parallel", task: "手推 Column Parallel + Row Parallel 的切分与通信", output: "MLP 切分图" },
-      { day: "D4", title: "Pipeline Parallel", task: "推导 bubble 比例，比较 GPipe、1F1B 与 interleaved PP", output: "bubble 计算题" },
-      { day: "D5", title: "MoE 与 Expert Parallel", task: "画出 token dispatch / combine 与 all-to-all 路径", output: "EP 通信图" },
-      { day: "D6", title: "NCCL 排障", task: "整理 hang 的检查顺序：日志、拓扑、网卡、collective、straggler", output: "runbook" },
-      { day: "D7", title: "70B 方案评审", task: "在 64×80GB 上做一版并行组合并算显存/带宽账", output: "训练方案 1 页" },
-    ],
-  },
-  {
-    id: "week-3",
-    week: "W03",
-    title: "推理：让 GPU 不闲",
-    subtitle: "KV Cache → vLLM → 量化 → 投机解码 → PD 分离",
-    theme: "推理系统",
-    outcome: "能设计一套带 SLO 的在线推理服务，说明 batching、KV Cache 管理、量化与路由如何共同影响 TTFT、TPOT 和成本。",
-    days: [
-      { day: "D1", title: "两阶段性能", task: "对比 Prefill / Decode 的操作、瓶颈与核心指标", output: "指标卡片" },
-      { day: "D2", title: "PagedAttention", task: "画出 block table，解释内部/外部碎片与 copy-on-write", output: "分页管理示意图" },
-      { day: "D3", title: "调度与批处理", task: "比较 static batching 与 continuous batching；理解 chunked prefill", output: "调度时间线" },
-      { day: "D4", title: "缓存复用", task: "解释 Prefix Cache 命中、淘汰与多租户隔离", output: "命中率 / 收益估算" },
-      { day: "D5", title: "压缩与加速", task: "梳理 GPTQ、AWQ、SmoothQuant、KV 量化、投机解码", output: "方法-收益-风险表" },
-      { day: "D6", title: "PD 分离", task: "分析 TTFT / TPOT 解耦、KV 传输与扩缩容收益", output: "PD 架构图" },
-      { day: "D7", title: "7B / 100 QPS 设计", task: "给出副本数、显存预算、SLO、降级与压测方案", output: "推理系统设计稿" },
-    ],
-  },
-  {
-    id: "week-4",
-    week: "W04",
-    title: "平台：把系统讲圆",
-    subtitle: "K8s / 调度 → 网络存储 → 可靠性 → 模拟面试",
-    theme: "平台与表达",
-    outcome: "能完成 45 分钟 AI Infra 系统设计面试：先给假设与数字，再画架构、定指标、讲故障和 10× 演进。",
-    days: [
-      { day: "D1", title: "GPU 调度与多租户", task: "对比整卡、MIG、MPS、time-slicing 与 gang scheduling", output: "隔离方案对照表" },
-      { day: "D2", title: "网络与集合通信", task: "练习 RDMA、fat-tree、rail-optimized 与 AllReduce 通信量", output: "网络瓶颈判断" },
-      { day: "D3", title: "数据与存储", task: "分析 checkpoint、并行文件系统、对象存储和预取流水线", output: "数据路径图" },
-      { day: "D4", title: "可靠性", task: "设计异步 checkpoint、故障检测、重调度与断点恢复", output: "故障演练表" },
-      { day: "D5", title: "可观测性", task: "列硬件、运行时、请求、质量四层指标与 tracing 关联", output: "指标字典" },
-      { day: "D6", title: "全真模拟", task: "45 分钟完成“1000 卡训练平台”与“在线推理平台”二选一", output: "录屏回看" },
-      { day: "D7", title: "项目与反问", task: "用 STAR + 技术决策整理 2 个项目；准备 3 个反问", output: "面试讲述稿" },
-    ],
   },
 ];
 
