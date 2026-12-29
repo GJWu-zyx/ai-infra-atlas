@@ -49,10 +49,14 @@ for (const source of SOURCES) {
 }
 
 const chapterIds = [];
-for (const week of ROADMAP) {
-  assert(week.chapters.length === 5, `Roadmap ${week.id} expected 5 chapters, received ${week.chapters.length}`);
-  for (const chapter of week.chapters) {
+for (const [weekIndex, week] of ROADMAP.entries()) {
+  assert(week.chapters.length === 10, `Roadmap ${week.id} expected 10 chapters, received ${week.chapters.length}`);
+  for (const [chapterIndex, chapter] of week.chapters.entries()) {
     chapterIds.push(`${week.id}:${chapter.id}`);
+    assert(
+      chapter.index === `${weekIndex + 1}.${chapterIndex + 1}`,
+      `Chapter ${chapter.id} expected index ${weekIndex + 1}.${chapterIndex + 1}, received ${chapter.index}`,
+    );
     assert(chapter.readings.length >= 2, `Chapter ${chapter.id} needs at least 2 readings`);
     assert(Boolean(chapter.formula || chapter.table), `Chapter ${chapter.id} needs a formula or table`);
     assert(chapter.interview.question.length > 8, `Chapter ${chapter.id} needs an interview question`);
@@ -66,7 +70,7 @@ for (const week of ROADMAP) {
 }
 
 for (const id of duplicates(chapterIds)) errors.push(`Duplicate roadmap chapter id: ${id}`);
-assert(chapterIds.length === 20, `Expected 20 roadmap chapters, received ${chapterIds.length}`);
+assert(chapterIds.length === 40, `Expected 40 roadmap chapters, received ${chapterIds.length}`);
 
 if (errors.length > 0) {
   console.error(`Data validation failed with ${errors.length} issue(s):`);

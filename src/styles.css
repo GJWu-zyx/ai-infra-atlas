@@ -1121,6 +1121,8 @@ select:focus-visible {
   position: sticky;
   top: 84px;
   align-self: start;
+  max-height: calc(100vh - 104px);
+  overflow-y: auto;
   min-height: 0;
   padding: 28px 24px 24px;
   background-image:
@@ -1130,6 +1132,8 @@ select:focus-visible {
   border: 1px solid var(--hero-line);
   border-radius: 8px;
   box-shadow: 9px 9px 0 color-mix(in srgb, var(--accent) 16%, transparent);
+  scrollbar-color: #465143 transparent;
+  scrollbar-width: thin;
 }
 
 .roadmap-brief h3 {
@@ -4094,6 +4098,8 @@ select:focus-visible {
   .roadmap-brief {
     position: relative;
     top: auto;
+    max-height: none;
+    overflow: visible;
     min-height: 0;
     box-shadow: none;
   }

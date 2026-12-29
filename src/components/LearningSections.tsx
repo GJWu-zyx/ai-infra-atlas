@@ -130,7 +130,7 @@ export function RoadmapSection({
           index="01"
           eyebrow="STUDY ROADMAP"
           title="四周知识讲义：把原理讲到能推导"
-          description="每周 5 节完整讲义，从核心结论、工作机制、公式与对比表，一直讲到面试问法和常见误区。章节目录与已读进度只是导航，正文才是主体。"
+          description="每周 10 节完整讲义，从核心结论、工作机制、公式与对比表，一直讲到面试问法和常见误区。章节目录与已读进度只是导航，正文才是主体。"
           aside={
             <div className="roadmap-total">
               <span>已读章节</span>
@@ -197,7 +197,7 @@ export function RoadmapSection({
             <div className="roadmap-outcome">
               <Target size={20} />
               <div>
-                <span>学完这五节，你应该能</span>
+                <span>学完这一周，你应该能</span>
                 <p>{week.outcome}</p>
               </div>
             </div>
